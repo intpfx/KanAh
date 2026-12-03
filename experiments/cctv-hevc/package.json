@@ -1,0 +1,15 @@
+{
+  "name": "kanah-cctv-hevc",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun src/pipeline.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "mp4-muxer": "5.2.2"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5"
+  }
+}
