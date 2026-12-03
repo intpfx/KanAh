@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { SourceError } from "./upstream";
 
 export const GD_API = "https://music-api.gdstudio.xyz/api.php";
@@ -93,4 +94,47 @@ async function readRelatedJson(view: Bun.WebView, urls: (URL | undefined)[]) {
       return null;
     }
   }))`).catch(() => []);
+}
+
+let activeLinuxViews = 0;
+
+export async function readGdLinuxJson(url: URL, signal: AbortSignal, related: (URL | undefined)[]): Promise<unknown[]> {
+  signal.throwIfAborted();
+  if (activeLinuxViews >= 2) throw new SourceError("GD 音乐台请求繁忙，请稍后重试", 503);
+  activeLinuxViews++;
+  try {
+    const runner = ["xvfb-run", "-a", "dbus-run-session", "--", "/usr/bin/python3",
+      fileURLToPath(new URL("./gd-webkitgtk.py", import.meta.url))];
+    const command = process.getuid?.() === 0 ? ["runuser", "-u", "nobody", "--", "env", "HOME=/tmp", ...runner] : runner;
+    const worker = Bun.spawn(command, {
+      detached: true,
+      stdin: new Blob([JSON.stringify([url.href, ...related.map(address => address?.href ?? null)])]),
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const abort = () => {
+      try { process.kill(-worker.pid, "SIGTERM"); } catch { /* The worker already exited. */ }
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    try {
+      const [body, code] = await Promise.all([new Response(worker.stdout).text(), worker.exited]);
+      signal.throwIfAborted();
+      if (code || Buffer.byteLength(body) > GD_RESPONSE_LIMIT * 4) {
+        throw new SourceError("无法启动 GD 音乐台的容器浏览器，请稍后重试", 502);
+      }
+      const response = JSON.parse(body) as { error?: string; results?: unknown[] };
+      if (response.error) throw new SourceError(response.error, 502);
+      if (!Array.isArray(response.results)) throw new SourceError("GD 音乐台未返回有效的 API 数据", 502);
+      return response.results;
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof SourceError) throw error;
+    throw new SourceError("无法读取 GD 音乐台的 API 数据，请稍后重试", 502);
+  } finally {
+    activeLinuxViews--;
+  }
 }

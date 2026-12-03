@@ -1,4 +1,4 @@
-import { GD_API, GD_RESPONSE_LIMIT, readGdWebJson, useGdWebView } from "./gd-web";
+import { GD_API, GD_RESPONSE_LIMIT, readGdLinuxJson, readGdWebJson, useGdWebView } from "./gd-web";
 import { registerMedia, relayMedia } from "./relay";
 import { boundedText, httpUrl, requireSuccess, SourceError, sourceHeaders, upstreamRequest } from "./upstream";
 
@@ -279,6 +279,9 @@ async function gdRequest(base: URL, signal: AbortSignal, primary: GdParams, ...r
   const url = toUrl(primary);
   const metadata = related.map(params => params && toUrl(params));
   if (useGdWebView(base)) return readGdWebJson(url, signal, metadata);
+  if (process.platform === "linux" && Bun.env.KANAH_GD_WEBKITGTK === "1" && base.href === GD_API) {
+    return readGdLinuxJson(url, signal, metadata);
+  }
   return Promise.all([
     gdHttpRequest(url, signal),
     ...metadata.map(address => address && gdHttpRequest(address, signal).catch(() => undefined)),

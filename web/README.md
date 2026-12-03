@@ -56,3 +56,9 @@ Bun 监听本机回环地址。开发时可运行 `bun run dev`，使用 `KANAH_
 
 目录和选集通过看啊 API 加载。无需自定义请求头的 HTTPS 视频默认由浏览器直接请求。
 HTTP 来源和需要自定义请求头的来源仍走服务端中继。
+
+### 容器音乐请求
+
+Debian 托管镜像安装 `python3-gi gir1.2-webkit2-4.1 xvfb xauth dbus-x11` 后，
+设置 `KANAH_GD_WEBKITGTK=1`，默认 GD 查询走容器内的 WebKitGTK。
+自定义 `KANAH_MUSIC_API` 仍按该来源配置请求。
