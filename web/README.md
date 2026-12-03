@@ -51,3 +51,8 @@ Bun 监听本机回环地址。开发时可运行 `bun run dev`，使用 `KANAH_
 反向代理需透传原始 Host。设置 `KANAH_PUBLIC_ORIGIN=https://kanah.niuberber.com` 后，
 服务监听容器网络接口，API 校验配置的域名及 HTTPS 来源，媒体请求及跳转仅可访问公网地址。
 通过 `KANAH_PORT` 指定容器端口。公网模式关闭服务器共享媒体缓存，浏览器仍保存自身设置和播放进度。
+
+### 客户端直连测试
+
+打开 [影视直连测试](https://kanah.niuberber.com/?playback=direct#vod)。目录和选集仍走看啊 API，
+视频地址由浏览器直接访问，直连失败会显示错误。适用于无需自定义请求头的 HTTPS 视频源。

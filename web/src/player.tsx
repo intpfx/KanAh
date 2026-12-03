@@ -235,8 +235,20 @@ export function Player(props: PlayerProps) {
         }
       };
 
+      const direct = item.kind === "vod" && new URLSearchParams(location.search).get("playback") === "direct";
       try {
-        const path = await playbackPath({ ...target, hls: isHls }, signal);
+        let path: string;
+        if (direct) {
+          const url = new URL(target.url, location.origin);
+          if (url.protocol !== "https:" || url.username || url.password ||
+              target.url.startsWith("/") || Object.keys(target.headers ?? {}).length > 0) {
+            fail("客户端直连需要 HTTPS 视频地址，且来源不能要求自定义请求头。");
+            return;
+          }
+          path = url.href;
+        } else {
+          path = await playbackPath({ ...target, hls: isHls }, signal);
+        }
         if (!active()) return;
         const reportMediaError = async (responseText?: string) => {
           if (!active()) return;
@@ -256,7 +268,7 @@ export function Player(props: PlayerProps) {
               return;
             }
           } catch { /* Keep the generic media error when no server detail is available. */ }
-          fail();
+          fail(direct ? "客户端直连播放失败，请检查来源在当前网络是否可用。" : undefined);
         };
         media.onerror = () => { void reportMediaError(); };
         timeout = setTimeout(() => fail("起播超时，按确认重试或切换来源。"), 18_000);
