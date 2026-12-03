@@ -1,5 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
 import type Hls from "hls.js";
+import { httpUrl } from "./content";
 import { playbackPath, readLocal, savePreference, type MediaItem } from "./library";
 
 export interface PlayerState {
@@ -235,20 +236,11 @@ export function Player(props: PlayerProps) {
         }
       };
 
-      const direct = item.kind === "vod" && new URLSearchParams(location.search).get("playback") === "direct";
+      const videoUrl = item.kind === "vod" && !Object.keys(target.headers ?? {}).length
+        ? httpUrl(target.url) : undefined;
+      const direct = videoUrl?.startsWith("https://") ?? false;
       try {
-        let path: string;
-        if (direct) {
-          const url = new URL(target.url, location.origin);
-          if (url.protocol !== "https:" || url.username || url.password ||
-              target.url.startsWith("/") || Object.keys(target.headers ?? {}).length > 0) {
-            fail("客户端直连需要 HTTPS 视频地址，且来源不能要求自定义请求头。");
-            return;
-          }
-          path = url.href;
-        } else {
-          path = await playbackPath({ ...target, hls: isHls }, signal);
-        }
+        const path = direct && videoUrl ? videoUrl : await playbackPath({ ...target, hls: isHls }, signal);
         if (!active()) return;
         const reportMediaError = async (responseText?: string) => {
           if (!active()) return;
