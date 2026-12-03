@@ -114,13 +114,40 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+async function resolvePublicDns(hostname: string, signal: AbortSignal): Promise<LookupAddress[]> {
+  const answers = await Promise.allSettled(["A", "AAAA"].map(async type => {
+    const url = new URL("https://1.1.1.1/dns-query");
+    url.search = new URLSearchParams({ name: hostname, type }).toString();
+    const response = await fetch(url, {
+      headers: { Accept: "application/dns-json" },
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+    });
+    if (!response.ok) return [];
+    const data = await response.json() as { Answer?: { data: string }[] };
+    return (data.Answer ?? []).flatMap(({ data: address }) => {
+      const family = isIP(address);
+      return family ? [{ address, family }] : [];
+    });
+  }));
+  signal.throwIfAborted();
+  return answers.flatMap(result => result.status === "fulfilled" ? result.value : []);
+}
+
 async function resolveTarget(url: URL, root: URL, signal: AbortSignal): Promise<LookupAddress[]> {
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
   const family = isIP(hostname);
-  const addresses = family ? [{ address: hostname, family }] :
+  let addresses = family ? [{ address: hostname, family }] :
     await withAbort(lookup(hostname, { all: true }), signal);
-  if (Bun.env.KANAH_PUBLIC_ORIGIN && !addresses.every(publicAddress)) {
-    throw new SourceError("公网实例只允许访问公网媒体来源。", 403);
+  if (Bun.env.KANAH_PUBLIC_ORIGIN) {
+    // The Mac hosting network can return proxy fake IPs to the container resolver.
+    // Resolve independently rather than letting those addresses bypass the public-IP check.
+    if (!family && addresses.length && addresses.every(({ address, family }) =>
+      family === 4 ? address.startsWith("198.18.") : /^fdfe:dcba:9876:/i.test(address))) addresses = await resolvePublicDns(hostname, signal);
+    if (!addresses.length || !addresses.every(publicAddress)) {
+      throw new SourceError("公网实例只允许访问公网媒体来源。", 403);
+    }
+    return addresses;
   }
   if (!addresses.length || (root.origin !== url.origin &&
       !addresses.every(publicAddress) && !hasProxyDnsPair(url, addresses))) {
