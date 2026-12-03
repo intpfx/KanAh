@@ -157,6 +157,14 @@ export async function relayMedia(request: Request, url: URL): Promise<Response |
   const result = await upstreamRequest(initial, {
     root: session.root, headers: session.headers, method: request.method, range, ifRange, signal: request.signal,
   });
+  if (result.status === 403 && result.body) {
+    const notice = await boundedText(result, 8192, AbortSignal.any([
+      request.signal, AbortSignal.timeout(1500),
+    ])).catch(() => "");
+    if (/the region has been denied\b/i.test(notice)) {
+      throw new SourceError("视频来源限制了当前服务器所在地区，请切换可用的影视来源。", 502);
+    }
+  }
   const type = result.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
   const isManifest = resource.hls || /\.m3u8$/i.test(result.url.pathname) ||
     /^(?:audio|application)\/(?:vnd\.apple\.|x-)?mpegurl$/.test(type);

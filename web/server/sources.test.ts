@@ -32,6 +32,8 @@ beforeAll(() => {
     async fetch(request) {
       const url = new URL(request.url);
       switch (url.pathname) {
+        case "/region-denied.m3u8":
+          return new Response("<h1>403 Forbidden</h1>The region has been denied.", { status: 403 });
         case "/cms/api":
           vodRequests.push({
             url, method: request.method, body: await request.text(), authorization: request.headers.get("authorization"),
@@ -212,4 +214,12 @@ test("relay drops active response types and rejects automatic redirects to anoth
   expect(response.headers.get("Content-Type")).toBe("video/mp4");
   expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
   expect(response.headers.get("Content-Security-Policy")).toContain("sandbox");
+});
+
+
+test("relay identifies an upstream playback region restriction", async () => {
+  const registration = await post("/api/media", { url: target("/region-denied.m3u8"), hls: true });
+  const response = await call((await registration.json()).path);
+  expect(response.status).toBe(502);
+  expect(await response.json()).toEqual({ error: "视频来源限制了当前服务器所在地区，请切换可用的影视来源。" });
 });

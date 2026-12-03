@@ -238,7 +238,27 @@ export function Player(props: PlayerProps) {
       try {
         const path = await playbackPath({ ...target, hls: isHls }, signal);
         if (!active()) return;
-        media.onerror = () => fail();
+        const reportMediaError = async (responseText?: string) => {
+          if (!active()) return;
+          try {
+            // Native HLS hides HTTP errors from the media element. Check the
+            // same-origin manifest when startup fails before metadata arrives.
+            if (!responseText && isHls && media.readyState === 0 && path.startsWith("/api/media/")) {
+              const response = await fetch(path, {
+                signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+              });
+              if (!response.ok) responseText = await response.text();
+              else void response.body?.cancel().catch(() => {});
+            }
+            const detail = path.startsWith("/api/media/") && responseText && JSON.parse(responseText);
+            if (typeof detail?.error === "string") {
+              fail(detail.error);
+              return;
+            }
+          } catch { /* Keep the generic media error when no server detail is available. */ }
+          fail();
+        };
+        media.onerror = () => { void reportMediaError(); };
         timeout = setTimeout(() => fail("起播超时，按确认重试或切换来源。"), 18_000);
         loaded = true;
         if (!isHls || media.canPlayType("application/vnd.apple.mpegurl")) {
@@ -258,7 +278,7 @@ export function Player(props: PlayerProps) {
             if (data.type === HlsClient.ErrorTypes.MEDIA_ERROR && !recovered) {
               recovered = true;
               client.recoverMediaError();
-            } else fail();
+            } else void reportMediaError(data.response?.text);
           });
           client.loadSource(path);
           client.attachMedia(media);
