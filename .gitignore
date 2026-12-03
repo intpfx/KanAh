@@ -34,3 +34,8 @@ __pycache__/
 # Legacy local libraries and launcher artwork.
 /app/libs/*.aar
 /app/src/main/res/drawable-nodpi/banner.png
+
+# Bun Web dependencies, bundles and saved media.
+/web/node_modules/
+/web/dist/
+/web/.media-cache/

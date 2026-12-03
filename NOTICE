@@ -10,3 +10,7 @@ Third-party components remain subject to their own licenses and notices:
 - Tabler SVG-derived icons: app/src/main/assets/tabler-icons-LICENSE.txt (MIT).
 - Gradle Wrapper scripts and bootstrap JAR: docs/LICENSE-Apache-2.0.txt.
 - Cronet is resolved from Google Maven. Its upstream license is declared in its Maven POM.
+- Web runtime dependencies: React and React DOM (MIT), hls.js (Apache-2.0), and
+  Lucide (ISC, including its Feather MIT attribution). The installed packages
+  include their respective license texts. Roboto and Noto Sans SC are distributed
+  through Fontsource under SIL Open Font License 1.1.
