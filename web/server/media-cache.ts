@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, open, rename, rm } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
+import { readCacheResponse } from "../shared/cache-response";
 import { decodedBody } from "./upstream";
 
 type LoadMedia = (request: Request) => Promise<Response | undefined>;
@@ -10,6 +11,14 @@ interface CachedMedia {
   path: string;
   size: number;
   hls: boolean;
+}
+
+interface DownloadProgress {
+  bytes: number;
+  totalBytes?: number;
+  completedParts?: number;
+  totalParts?: number;
+  phase: "preparing" | "downloading" | "verifying";
 }
 
 class CacheError extends Error {
@@ -72,9 +81,19 @@ function sourceUrl(value: string, base: URL): URL {
 
 async function loadMedia(load: LoadMedia, url: URL, signal: AbortSignal): Promise<Response> {
   signal.throwIfAborted();
-  const response = await load(new Request(url, { signal }));
-  if (!response?.body || response.status !== 200) {
-    await response?.body?.cancel().catch(() => {});
+  const response = await readCacheResponse(async headers => {
+    const result = await load(new Request(url, { signal, headers }));
+    if (!result) throw new CacheError("找不到缓存来源，请刷新播放地址。", 502);
+    return result;
+  }, signal);
+  if (!response.body || response.status !== 200) {
+    if (response.headers.get("Content-Type")?.startsWith("application/json")) {
+      const message = (await response.json().catch(() => null))?.error;
+      if (typeof message === "string" && message.length <= 160 && !message.includes("://")) {
+        throw new CacheError(message, 502);
+      }
+    }
+    await response.body?.cancel().catch(() => {});
     throw new CacheError("无法完整读取媒体，请刷新播放地址后重试。", 502);
   }
   return response;
@@ -88,18 +107,23 @@ function checkSize(size: number, limit: number) {
   if (size > limit) throw new CacheError("媒体超出缓存容量限制。", 413);
 }
 
+function decodedLength(response: Response) {
+  const encoding = response.headers.get("Content-Encoding")?.trim().toLowerCase();
+  if (encoding && encoding !== "identity") return;
+  const length = response.headers.get("Content-Length");
+  return length !== null && /^\d+$/.test(length) ? Number(length) : undefined;
+}
+
 async function readBody(
   response: Response,
   limit: number,
   consume: (chunk: Uint8Array) => void | Promise<void>,
 ) {
-  const length = response.headers.get("Content-Length");
-  const declaredSize = length !== null && /^\d+$/.test(length) ? Number(length) : undefined;
-  const encoding = response.headers.get("Content-Encoding")?.trim().toLowerCase();
+  const declaredSize = decodedLength(response);
   const reader = decodedBody(response)!.getReader();
   let size = 0;
   try {
-    if (declaredSize !== undefined && (!encoding || encoding === "identity")) checkSize(declaredSize, limit);
+    if (declaredSize !== undefined) checkSize(declaredSize, limit);
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -107,7 +131,7 @@ async function readBody(
       checkSize(size, limit);
       await consume(value);
     }
-    if (declaredSize !== undefined && (!encoding || encoding === "identity") && declaredSize !== size) {
+    if (declaredSize !== undefined && declaredSize !== size) {
       throw new CacheError("来源未返回完整媒体，请重试。", 502);
     }
   } catch (error) {
@@ -119,9 +143,10 @@ async function readBody(
   if (!size) throw new CacheError("来源返回了空媒体。", 502);
 }
 
-function createBudget() {
+function createBudget(progress: DownloadProgress) {
   let size = 0;
   return {
+    progress,
     get size() { return size; },
     add(bytes: number) {
       checkSize(size + bytes, MAX_BYTES);
@@ -139,8 +164,10 @@ async function writeMedia(response: Response, path: string, budget: Budget) {
   });
   try {
     await readBody(response, MAX_BYTES - budget.size, async (chunk) => {
+      // Reserve space before concurrent writes, but report only successful writes.
       budget.add(chunk.byteLength);
       await writer.writeFile(chunk);
+      budget.progress.bytes += chunk.byteLength;
     });
   } finally {
     await writer.close();
@@ -265,18 +292,24 @@ async function downloadHls(
     }
     const body = new TextEncoder().encode(rewritten.join("\n") + "\n");
     budget.add(body.byteLength);
-    await Bun.write(join(folder, name), body);
+    const written = await Bun.write(join(folder, name), body);
+    budget.progress.bytes += written;
     ancestors.delete(url.href);
     playlists.set(url.href, name);
     return name;
   }
 
   await savePlaylist(root, response);
+  // Count the chosen variant's unique files, not every reference to a byte range.
+  budget.progress.phase = "downloading";
+  budget.progress.totalParts = assets.size;
+  budget.progress.completedParts = 0;
   const pending = assets.entries();
   async function saveSegments() {
     for (const [url, name] of pending) {
       const segment = await loadMedia(load, new URL(url), signal);
       await writeMedia(segment, join(folder, name), budget);
+      budget.progress.completedParts = (budget.progress.completedParts ?? 0) + 1;
     }
   }
   const workers = await Promise.allSettled(
@@ -309,11 +342,11 @@ function directExtension(url: URL, response: Response): string {
   throw new CacheError("来源未返回可保存的音频或视频。", 422);
 }
 
-async function download(directory: string, id: string, source: URL, load: LoadMedia): Promise<CachedMedia> {
+async function download(directory: string, id: string, source: URL, load: LoadMedia, progress: DownloadProgress): Promise<CachedMedia> {
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(45 * 60 * 1000)]);
   const response = await loadMedia(load, source, signal);
-  const budget = createBudget();
+  const budget = createBudget(progress);
   const hls = isManifest(source, response);
   let name: string;
   if (hls) {
@@ -326,6 +359,9 @@ async function download(directory: string, id: string, source: URL, load: LoadMe
       await response.body?.cancel().catch(() => {});
       throw error;
     }
+    progress.phase = "downloading";
+    const length = decodedLength(response);
+    if (length && length <= MAX_BYTES) progress.totalBytes = length;
     await writeMedia(response, join(directory, name), budget);
   }
   return { id, path: `/api/cache/${id}/${name}`, size: budget.size, hls };
@@ -395,17 +431,18 @@ async function readFile(request: Request, path: string, name: string) {
 
 export function createMediaCache({ directory, load }: { directory: string; load: LoadMedia }) {
   const root = resolve(directory);
-  const downloads = new Map<string, Promise<CachedMedia>>();
+  const downloads = new Map<string, { result: Promise<CachedMedia>; progress: DownloadProgress }>();
   const removing = new Set<string>();
 
-  async function save(id: string, source: URL): Promise<CachedMedia> {
+  async function save(id: string, source: URL, progress: DownloadProgress): Promise<CachedMedia> {
     const final = join(root, id);
     const previous = await readInfo(final, id);
     if (previous) return previous;
     await mkdir(root, { recursive: true, mode: 0o700 });
     const staging = await mkdtemp(join(root, ".download-"));
     try {
-      const cached = await download(staging, id, source, load);
+      const cached = await download(staging, id, source, load, progress);
+      progress.phase = "verifying";
       await Bun.write(join(staging, "info.json"), JSON.stringify(cached));
       try {
         await rename(staging, final);
@@ -452,10 +489,12 @@ export function createMediaCache({ directory, load }: { directory: string; load:
         let job = downloads.get(id);
         if (!job) {
           if (downloads.size >= MAX_DOWNLOADS) return cacheJson({ error: "正在保存其他媒体，请稍后重试。" }, 429);
-          job = save(id, source).finally(() => { downloads.delete(id); });
+          const progress: DownloadProgress = { bytes: 0, phase: "preparing" };
+          const result = save(id, source, progress).finally(() => { downloads.delete(id); });
+          job = { result, progress };
           downloads.set(id, job);
         }
-        return cacheJson(await job);
+        return cacheJson(await job.result);
       }
       if (match) {
         const [, id, name] = match;
@@ -464,9 +503,10 @@ export function createMediaCache({ directory, load }: { directory: string; load:
           return await readFile(request, join(folder, name), name);
         }
         if (!name && request.method === "GET") {
+          const job = downloads.get(id);
+          if (job) return cacheJson({ id, pending: true, progress: job.progress }, 202);
           const info = await readInfo(folder, id);
           if (info) return cacheJson(info);
-          if (downloads.has(id)) return cacheJson({ id, pending: true }, 202);
           return cacheJson({ error: "缓存不存在。" }, 404);
         }
         if (!name && request.method === "DELETE") {

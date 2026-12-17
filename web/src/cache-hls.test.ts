@@ -111,3 +111,45 @@ test("bounds concurrency and waits for outstanding writes on failure without sch
   expect(finished).toBe(3);
   expect(reads).toBe(4);
 });
+
+test("direct HTTPS cache follows redirected manifest bases and counts only committed unique files", async () => {
+  const root = new URL("https://source.example.test/token.m3u8");
+  const redirect = (body: string, url: string) => Object.defineProperties(new Response(body), {
+    url: { value: url }, redirected: { value: true },
+  });
+  const reads: string[] = [];
+  const output = new Map<string, string>();
+  const parts: number[][] = [];
+  let interrupted = false;
+  await saveHls(root, redirect(master("sub/stream.m3u8"), "https://edge.example.test/a/main.m3u8"),
+    async url => {
+      reads.push(url.href);
+      if (url.pathname.endsWith(".m3u8")) return redirect(vod(
+        '#EXT-X-MAP:URI="init.m4s"', "part.m4s?key=1", "part.m4s?key=1", "../b.ts",
+      ), "https://static.example.test/media/hd/list.m3u8");
+      return new Response("part");
+    }, async (name, r) => {
+      if (name === "part-2.m4s" && !interrupted) {
+        interrupted = true;
+        throw new TypeError("connection reset");
+      }
+      output.set(name, await r.text());
+    }, { direct: true, onParts: (done, total) => parts.push([done, total]), retryWrite: e => e instanceof TypeError });
+  expect(reads[0]).toBe("https://edge.example.test/a/sub/stream.m3u8");
+  expect(reads).toContain("https://static.example.test/media/hd/init.m4s");
+  expect(reads).toContain("https://static.example.test/media/b.ts");
+  expect(reads.filter(uri => uri === "https://static.example.test/media/hd/part.m4s?key=1")).toHaveLength(2);
+  expect(parts).toEqual([[0,3],[1,3],[2,3],[3,3]]);
+  expect(output.size).toBe(5);
+  expect(output.get("list-1.m3u8")).toContain("part-2.m4s");
+  expect(Array.from(output.values()).join("")).not.toContain("https://");
+});
+
+test("direct playlists do not initiate downloads to local or credentialed addresses", async () => {
+  const { read, write, requested } = fixture();
+  for (const uri of ["http://x.example.test/s.ts", "https://name:secret@x.example.test/s.ts",
+    "https://192.168.0.1/a", "https://localhost/a", "https://[::1]/a", "data:text/plain,no"]) {
+    await expect(saveHls(root, new Response(vod(uri)), read, write, { direct: true })).rejects.toThrow();
+  }
+  expect(requested).toHaveLength(0);
+});

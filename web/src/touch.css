@@ -130,6 +130,12 @@
 .media-actions button:active { background: #ffffff1a; }
 .media-actions button span { max-width: 5em; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .media-actions button svg { width: 18px; height: 18px; }
+.media-actions .cache-action .cache-readout { max-width: none; font-size: 12px; }
+.media-actions .cache-action:has(.cache-readout) { padding-inline: 8px; }
+@media (max-width: 440px) {
+  .media-actions .cache-action .spinner { display: none; }
+  [data-immersive=true] .media-actions button { flex-direction: column; font-size: 12px; gap: 2px; }
+}
 .touch-selection { padding-top: 14px; border-top: 1px solid #ffffff14; padding-bottom: 10px; }
 .touch-selection h2 {
   margin: 0;

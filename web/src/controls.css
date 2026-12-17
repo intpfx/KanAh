@@ -225,6 +225,16 @@
 .dialog-heading h2 { font-size: 18px; }
 .tv-options button { padding: 12px 14px; min-height: 50px; overflow-wrap: anywhere; }
 .cache-action { color: #c4e2ff; }
+.cache-readout {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  font-size: .82em;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cache-readout strong { font-size: 1.15em; }
 .media-actions button.cache-action {
   padding-inline: 12px;
   color: #cfe7ff;

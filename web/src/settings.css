@@ -30,6 +30,37 @@
 .source-dialog .advanced-form summary { cursor: pointer; }
 .source-dialog .source-form,
 .source-dialog .source-form label { grid-template-columns: minmax(0, 1fr); }
+.settings-row:has(.cache-meter) { flex-wrap: wrap; padding: 8px 0 14px; }
+.cache-meter {
+  flex: 0 0 100%;
+  min-width: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: #c0c7d4;
+}
+.cache-meter div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+.cache-meter strong { color: var(--tv-blue); }
+.cache-meter progress {
+  display: block;
+  width: 100%;
+  height: 7px;
+  border: 0;
+  border-radius: 7px;
+  overflow: hidden;
+  accent-color: var(--tv-blue);
+}
+.cache-meter progress[value] { appearance: none; background: #ffffff24; }
+.cache-meter progress[value]::-webkit-progress-bar { background: transparent; }
+.cache-meter progress[value]::-webkit-progress-value { background: var(--tv-blue); border-radius: 7px; }
+.cache-meter progress[value]::-moz-progress-bar { background: var(--tv-blue); border-radius: 7px; }
 
 .tv-app[data-compact="true"] .tv-settings {
   overscroll-behavior: contain;

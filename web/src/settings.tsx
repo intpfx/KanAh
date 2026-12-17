@@ -6,7 +6,8 @@ import {
 } from "./content";
 import { isXiguaSource, type SavedMedia } from "./library";
 import { GlassPane } from "./glass";
-import { Dialog, errorText, sizeLabel, Status } from "./ui";
+import { describeCacheProgress, sizeLabel, type CacheProgress } from "./cache-progress";
+import { Dialog, errorText, Status } from "./ui";
 
 export type SourceTab = "vod" | "music" | "cache";
 type UpdateLibrary = (update: (library: Library) => Library) => void;
@@ -15,10 +16,12 @@ const modes = [["api", "MacCMS"], ["tvbox", "TVBox"], ["direct", "视频链接"]
 const literalInput = { autoCapitalize: "none", autoCorrect: "off", spellCheck: false } as const;
 const maxPlaylistBytes = 4 * 1024 * 1024;
 
-export function SourceDialog({ cacheEnabled, browserCache, transfers, onCancel, initialTab, library, saved, pending, onChange, onRemoveCache, onPlayCache, onClose }: {
+export function SourceDialog({ cacheEnabled, browserCache, transfers, cancellable, cacheError, onCancel, initialTab, library, saved, pending, onChange, onRemoveCache, onPlayCache, onClose }: {
+  cacheError: string;
   cacheEnabled: boolean;
   browserCache: boolean;
-  transfers: Record<string, number>;
+  transfers: Record<string, CacheProgress>;
+  cancellable: Set<string>;
   onCancel: (key: string) => void;
   initialTab: SourceTab;
   library: Library;
@@ -41,7 +44,8 @@ export function SourceDialog({ cacheEnabled, browserCache, transfers, onCancel, 
       {tab === "vod" && <VodSettings sources={library.sources} movies={library.movies} change={onChange} />}
       {tab === "music" && <MusicSettings tracks={library.tracks} change={onChange} />}
       {tab === "cache" && browserCache && <p className="muted">缓存保存在当前浏览器。下载和投屏期间请保持页面打开，清除站点数据会移除缓存。</p>}
-      {tab === "cache" && <CacheSettings transfers={transfers} cancel={onCancel} entries={Object.values(saved)} pending={pending} remove={onRemoveCache}
+      {tab === "cache" && cacheError && <Status error>{cacheError}</Status>}
+      {tab === "cache" && <CacheSettings transfers={transfers} cancellable={cancellable} cancel={onCancel} entries={Object.values(saved)} pending={pending} remove={onRemoveCache}
         play={entry => { onClose(); onPlayCache(entry); }} />}
     </div>
   </Dialog>;
@@ -234,22 +238,39 @@ function MusicSettings({ tracks, change }: { tracks: Track[]; change: UpdateLibr
   </>;
 }
 
-function CacheSettings({ entries, pending, remove, play, transfers, cancel }: {
-  transfers: Record<string, number>; cancel: (key: string) => void;
+function CacheMeter({ entry, progress }: { entry: SavedMedia; progress?: CacheProgress }) {
+  const { phase, percent, metric, detail } = describeCacheProgress(progress);
+  const status = percent === undefined ? phase : phase + " " + metric;
+  const name = [entry.item.title, entry.item.subtitle].filter(Boolean).join(" ");
+  return <div className="cache-meter">
+    <div><strong>{status}</strong><span>{detail}</span></div>
+    <progress aria-label={name + " 缓存进度"} aria-valuetext={status + "，" + detail} value={percent} max={100} />
+  </div>;
+}
+
+function CacheSettings({ entries, pending, remove, play, transfers, cancellable, cancel }: {
+  transfers: Record<string, CacheProgress>; cancellable: Set<string>; cancel: (key: string) => void;
   entries: SavedMedia[]; pending: Set<string>; remove: (entry: SavedMedia) => Promise<void>; play: (entry: SavedMedia) => void;
 }) {
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
   const [deleting, setDeleting] = useState("");
   if (!entries.length) return <div className="empty-block"><Download size={29} /><span>还没有缓存的剧集或歌曲。</span></div>;
+  const saving = (entry: SavedMedia) => !entry.path && pending.has(entry.item.key);
+  const ordered = [...entries.filter(saving), ...entries.filter(entry => !saving(entry))];
   return <>
-    <h3>已缓存的媒体</h3>
+    <h3>缓存管理</h3>
     <div className="settings-list">
-      {entries.map(entry => <div className="settings-row" key={entry.id}>
+      {ordered.map(entry => <div className="settings-row" key={entry.id}>
         {entry.item.kind === "music" ? <Music2 size={19} /> : <Clapperboard size={19} />}
         <span className="row-text"><strong>{entry.item.title}</strong>
-          <span>{[entry.item.subtitle, pending.has(entry.item.key) ? "正在缓存 " + (transfers[entry.item.key] ? sizeLabel(transfers[entry.item.key]) : "") : entry.path ? sizeLabel(entry.size) : "等待完成"].filter(Boolean).join(" · ")}</span></span>
-        {confirm === entry.id ? <>
+          <span>{[entry.item.subtitle, entry.path ? sizeLabel(entry.size) : saving(entry) ? "" : "等待完成"].filter(Boolean).join(" · ")}</span></span>
+        {saving(entry) ? <>
+          {cancellable.has(entry.item.key) && <button type="button" className="quiet-button"
+            aria-label={["取消缓存", entry.item.title, entry.item.subtitle].filter(Boolean).join(" ")}
+            onClick={() => cancel(entry.item.key)}>取消缓存</button>}
+          <CacheMeter entry={entry} progress={transfers[entry.item.key]} />
+        </> : confirm === entry.id ? <>
           <button type="button" className="quiet-button" onClick={() => setConfirm("")}>取消</button>
           <button type="button" className="button danger compact" disabled={deleting === entry.id} onClick={() => {
             setDeleting(entry.id);
@@ -258,7 +279,6 @@ function CacheSettings({ entries, pending, remove, play, transfers, cancel }: {
               .finally(() => setDeleting(""));
           }}>删除</button>
         </> : <>
-          {transfers[entry.item.key] !== undefined && <button type="button" className="quiet-button" onClick={() => cancel(entry.item.key)}>取消缓存</button>}
           {entry.path && <button type="button" className="button compact" onClick={() => play(entry)}>播放</button>}
           {!pending.has(entry.item.key) && <RemoveButton title={entry.item.title} onClick={() => setConfirm(entry.id)} />}
         </>}

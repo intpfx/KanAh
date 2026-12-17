@@ -1,4 +1,7 @@
 import { saveHls } from "./cache-hls";
+import { CacheReadError, finalMediaURL, readCacheMedia, useCacheSource } from "./cache-source";
+import type { CacheProgress } from "./cache-progress";
+import type { Stream } from "./content";
 import type { CacheInfo } from "./library";
 
 export const cachePrefix = "/__kanah_cache/";
@@ -68,7 +71,7 @@ export async function deleteBrowserCache(id: string) {
 
 // A native video may request any byte range. Keep direct files in independently readable blocks.
 export async function writeBlocks(response: Response, write: (block: Uint8Array) => Promise<void>,
-  signal: AbortSignal, blockSize = chunkSize) {
+  signal: AbortSignal, blockSize = chunkSize, onRead?: (size: number) => void) {
   const reader = response.body!.getReader();
   let block = new Uint8Array(blockSize);
   let used = 0;
@@ -77,6 +80,7 @@ export async function writeBlocks(response: Response, write: (block: Uint8Array)
       signal.throwIfAborted();
       const { done, value } = await reader.read();
       if (done) break;
+      onRead?.(value.byteLength);
       for (let offset = 0; offset < value.length;) {
         signal.throwIfAborted();
         const length = Math.min(blockSize - used, value.length - offset);
@@ -99,12 +103,15 @@ export async function writeBlocks(response: Response, write: (block: Uint8Array)
 
 function declared(response: Response) {
   const length = response.headers.get("Content-Length");
-  return length && !response.headers.has("Content-Encoding") ? Number(length) : undefined;
+  const encoding = response.headers.get("Content-Encoding");
+  if (!length || (encoding && encoding.toLowerCase() !== "identity")) return;
+  const bytes = Number(length);
+  return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : undefined;
 }
 
 function ensureComplete(response: Response, size: number) {
   const expected = declared(response);
-  if (!size || (expected !== undefined && expected !== size)) throw new Error("文件不完整，请重新缓存。");
+  if (!size || (expected !== undefined && expected !== size)) throw new CacheReadError("文件不完整，请重新缓存。");
 }
 
 const extensions: Record<string, string> = {
@@ -113,37 +120,46 @@ const extensions: Record<string, string> = {
   "audio/aac": "aac", "audio/flac": "flac", "audio/webm": "webm",
 };
 
-export async function saveInBrowser(id: string, path: string, signal: AbortSignal,
-  progress: (written: number) => void): Promise<CacheInfo> {
+export async function saveInBrowser(id: string, stream: Stream, relayPath: () => Promise<string>,
+  signal: AbortSignal, progress: (value: CacheProgress) => void): Promise<CacheInfo> {
+  if (!hasCacheWorker()) throw new Error("离线组件未就绪，请刷新后重试。");
+  return useCacheSource(stream, relayPath, signal,
+    (url, direct) => download(id, url, direct, !!stream.hls, signal, progress),
+    () => progress({ bytes: 0, phase: "retrying" }));
+}
+
+async function download(id: string, url: URL, direct: boolean, isPlaylist: boolean, signal: AbortSignal,
+  progress: (value: CacheProgress) => void): Promise<CacheInfo> {
   const base = basePath(id);
-  if (!/^\/api\/media\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+$/.test(path) || !hasCacheWorker()) {
-    throw new Error("缓存地址或离线组件无效，请刷新后重试。");
-  }
   const storage = await navigator.storage?.estimate?.().catch(() => undefined);
   const available = storage?.quota ? storage.quota - (storage.usage ?? 0) : Infinity;
-  const url = new URL(path, location.origin);
   const abort = new AbortController();
   const combined = AbortSignal.any([signal, abort.signal]);
-  const read = (target: URL) => fetch(target, { signal: combined, redirect: "error", cache: "no-store", mode: "same-origin" });
+  const read = (target: URL) => readCacheMedia(target, direct, combined, () => report("retrying"));
   const store = await caches.open(namespace + id);
   let size = 0;
-  let lastUpdate = 0;
+  let lastUpdate = -Infinity;
+  let totalBytes: number | undefined;
+  let completedParts: number | undefined;
+  let totalParts: number | undefined;
+  function report(phase: CacheProgress["phase"] = "downloading", force = true) {
+    combined.throwIfAborted();
+    const now = performance.now();
+    if (!force && now - lastUpdate < 200) return;
+    lastUpdate = now;
+    progress({ phase, bytes: size, totalBytes, completedParts, totalParts });
+  }
   function reserve(bytes: number) {
     combined.throwIfAborted();
     if (size + bytes > available) throw new Error(quotaMessage);
     size += bytes;
-    if (performance.now() - lastUpdate > 400) {
-      lastUpdate = performance.now();
-      progress(size);
-    }
+    report("downloading", false);
   }
   try {
     const first = await read(url);
-    if (first.status !== 200 || !first.body || first.headers.has("Content-Range")) {
-      throw new Error("无法完整读取媒体，请检查来源或切换线路。");
-    }
-    const type = first.headers.get("Content-Type")?.split(";")[0].toLowerCase() ?? "";
-    const hls = /mpegurl/i.test(type) || path.endsWith(".m3u8");
+    const type = first.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() ?? "";
+    const path = finalMediaURL(first, url).pathname;
+    const hls = isPlaylist || /mpegurl/i.test(type) || /\.m3u8$/i.test(path) || /\.m3u8$/i.test(url.pathname);
     let name = "index.m3u8";
     if (hls) {
       await saveHls(url, first, read, async (file, response) => {
@@ -158,23 +174,42 @@ export async function saveInBrowser(id: string, path: string, signal: AbortSigna
         const mime = response.headers.get("Content-Type") ?? "application/octet-stream";
         const headers = new Headers({ "Content-Type": mime });
         if (declared(response)) headers.set("Content-Length", String(declared(response)));
-        await store.put(base + file, new Response(body, { headers }));
-        ensureComplete(response, count);
+        try {
+          await store.put(base + file, new Response(body, { headers }));
+          ensureComplete(response, count);
+        } catch (error) {
+          size -= count;
+          throw error;
+        }
+      }, {
+        direct,
+        onParts(done, total) {
+          completedParts = done;
+          totalParts = total;
+          report("downloading", done === 0 || done === total);
+        },
+        retryWrite(error) {
+          if (combined.aborted || !(error instanceof TypeError || error instanceof CacheReadError)) return false;
+          report("retrying");
+          return true;
+        },
       });
     } else {
-      const ext = extensions[type] ?? (type === "application/octet-stream" && path.match(/\.(mp4|webm|m4a|mp3|aac|flac|wav|ogg)$/)?.[1]);
-      if (!ext) throw new Error("暂不支持缓存此格式。");
-      if ((declared(first) ?? 0) > available) throw new Error(quotaMessage);
+      const ext = extensions[type] ?? (!type || type === "application/octet-stream" ?
+        path.toLowerCase().match(/\.(mp4|webm|m4a|mp3|aac|flac|wav|ogg)$/)?.[1] : undefined);
+      if (!ext) throw new CacheReadError("暂不支持缓存此格式。");
+      totalBytes = declared(first);
+      if ((totalBytes ?? 0) > available) throw new Error(quotaMessage);
+      report();
       name = "media." + ext;
       let index = 0;
       await writeBlocks(first, async block => {
-        reserve(block.byteLength);
         await store.put(base + "bytes-" + index++, new Response(block as Uint8Array<ArrayBuffer>));
-      }, combined);
+      }, combined, chunkSize, reserve);
       ensureComplete(first, size);
       await store.put(base + name, Response.json({ type, size, chunkSize }));
     }
-    combined.throwIfAborted();
+    report("verifying");
     const info = { id, size, hls, path: base + name };
     // Only the final marker makes the data readable by the worker or the next launch.
     await store.put(base + "complete.json", Response.json(info));

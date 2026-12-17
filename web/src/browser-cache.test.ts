@@ -22,3 +22,17 @@ test("stops writing on cancellation", async () => {
   }, abort.signal, 4)).rejects.toThrow();
   expect(writes).toEqual([4]);
 });
+
+test("receives byte updates before a slow download fills the first cache block", async () => {
+  const events: string[] = [];
+  const source = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(1));
+      controller.enqueue(new Uint8Array(2));
+      controller.close();
+    },
+  }));
+  await writeBlocks(source, async block => { events.push("store " + block.byteLength); },
+    new AbortController().signal, 8, size => events.push("read " + size));
+  expect(events).toEqual(["read 1", "read 2", "store 3"]);
+});

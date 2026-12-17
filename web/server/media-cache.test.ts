@@ -70,6 +70,103 @@ test("direct media is published atomically and can be served after a restart wit
   expect((await reopened(request(info.path)))?.status).toBe(404);
 });
 
+test("local cache downloads all ranges of a versioned response before publishing", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kanah-cache-"));
+  workspaces.push(directory);
+  const ranges: (string | null)[] = [];
+  const cache = createMediaCache({
+    directory,
+    async load(request) {
+      const range = request.headers.get("Range");
+      ranges.push(range);
+      return new Response(range ? "defg" : "abc", { status: 206, headers: {
+        "Content-Type": "video/mp4", "Content-Range": range ? "bytes 3-6/7" : "bytes 0-2/7", ETag: '"v1"',
+      } });
+    },
+  });
+  const saved = await cache(save("ranges", "/api/media/test/clip.mp4"));
+  expect(saved?.status).toBe(200);
+  expect(ranges).toEqual([null, "bytes=3-"]);
+  expect(await (await cache(request("/api/cache/ranges/media.mp4")))?.text()).toBe("abcdefg");
+});
+
+test("pending direct media reports written bytes and only a known decoded length", async () => {
+  const path = "/api/media/source/clip.mp4";
+  for (const lengthKnown of [true, false]) {
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const { cache } = await fixture({
+      [path]: () => {
+        let first = true;
+        const stream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (first) {
+              first = false;
+              controller.enqueue(new Uint8Array(3));
+              return;
+            }
+            paused.resolve();
+            await resume.promise;
+            controller.enqueue(new Uint8Array(5));
+            controller.close();
+          },
+        }, { highWaterMark: 0 });
+        return new Response(stream, { headers: lengthKnown ? { "Content-Length": "8" } : {} });
+      },
+    });
+    const download = cache(save("clip", path));
+    await paused.promise;
+    try {
+      const pending = await cache(request("/api/cache/clip"));
+      expect(pending?.status).toBe(202);
+      expect(await pending?.json()).toEqual({
+        id: "clip", pending: true,
+        progress: { phase: "downloading", bytes: 3, ...(lengthKnown ? { totalBytes: 8 } : {}) },
+      });
+      expect((await cache(request("/api/cache/clip/media.mp4")))?.status).toBe(404);
+    } finally {
+      resume.resolve();
+      await download;
+    }
+    const result = await cache(request("/api/cache/clip"));
+    expect(result?.status).toBe(200);
+    expect(await result?.json()).toEqual({ id: "clip", path: "/api/cache/clip/media.mp4", size: 8, hls: false });
+  }
+});
+
+test("HLS progress counts unique assets only when their writes finish", async () => {
+  const prefix = "/api/media/segments/";
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const pieces = Array.from({ length: 6 }, (_, index) => index + ".m4s");
+  const { cache } = await fixture({
+    [prefix + "clip.m3u8"]: () => new Response([
+      "#EXTM3U", "#EXT-X-TARGETDURATION:4", '#EXT-X-MAP:URI="0.m4s",BYTERANGE="2@0"',
+      "#EXTINF:4,", "#EXT-X-BYTERANGE:2@2", pieces[0],
+      ...pieces.slice(1).flatMap(piece => ["#EXTINF:4,", piece]),
+      "#EXT-X-ENDLIST",
+    ].join("\n"), { headers: playlistType }),
+    ...Object.fromEntries(pieces.map((name, index) => [prefix + name, async () => {
+      // The sixth request can only start after the first of five workers finished.
+      if (index === 5) paused.resolve();
+      if (index > 0) await resume.promise;
+      return new Response("0123");
+    }])),
+  });
+  const download = cache(save("clip", prefix + "clip.m3u8"));
+  await paused.promise;
+  const pending = await cache(request("/api/cache/clip"));
+  resume.resolve();
+  const result = await (await download)?.json();
+  expect(result.hls).toBe(true);
+  expect(pending?.status).toBe(202);
+  expect(await pending?.json()).toEqual({
+    id: "clip", pending: true,
+    progress: { phase: "downloading", bytes: result.size - 5 * 4, completedParts: 1, totalParts: 6 },
+  });
+  expect(await (await cache(request("/api/cache/clip")))?.json()).toEqual(result);
+});
+
 test("HLS saves an AVC variant with its audio, encryption key, and shared byte-range resource", async () => {
   const prefix = "/api/media/signed";
   const paths = {
@@ -158,14 +255,28 @@ test("incomplete downloads remain invisible, clean up staging, and can be retrie
 test("compressed upstream media is stored with usable decoded byte ranges", async () => {
   const path = "/api/media/source/track.mp3";
   const compressed = Bun.gzipSync("0123456789");
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
   const { cache } = await fixture({
-    [path]: () => new Response(compressed, { headers: {
+    [path]: () => new Response(new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        started.resolve();
+        await resume.promise;
+        controller.enqueue(compressed);
+        controller.close();
+      },
+    }, { highWaterMark: 0 }), { headers: {
       "Content-Type": "audio/mpeg",
       "Content-Encoding": "gzip",
       "Content-Length": String(compressed.byteLength),
     } }),
   });
-  const info = await (await cache(save("compressed", path)))?.json();
+  const download = cache(save("compressed", path));
+  await started.promise;
+  const pending = await cache(request("/api/cache/compressed"));
+  resume.resolve();
+  const info = await (await download)?.json();
+  expect((await pending?.json()).progress).toEqual({ phase: "downloading", bytes: 0 });
   expect(info.size).toBe(10);
   const range = await cache(request(info.path, { headers: { Range: "bytes=1-3" } }));
   expect(range?.headers.get("Content-Encoding")).toBeNull();
@@ -187,7 +298,7 @@ test("concurrent saves of the same ID use one staged copy and serialize deletion
   const retry = cache(save("song", path));
   const pending = await cache(request("/api/cache/song"));
   expect(pending?.status).toBe(202);
-  expect(await pending?.json()).toEqual({ id: "song", pending: true });
+  expect(await pending?.json()).toEqual({ id: "song", pending: true, progress: { phase: "preparing", bytes: 0 } });
   expect((await cache(request("/api/cache/song", { method: "DELETE" })))?.status).toBe(409);
   finish.resolve(new Response("audio", { headers: { "Content-Type": "audio/mpeg" } }));
   expect(await (await first)?.json()).toEqual(await (await retry)?.json());

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useImperativeHandle, useRef, useState, type
 import { LoaderCircle, Maximize, Minimize, X } from "lucide-react";
 import { GlassButton, useMediaQuery } from "./glass";
 import { EpisodeGrid, MediaActions, SceneTools, Timeline, Transport } from "./playback-controls";
+import type { CacheProgress } from "./cache-progress";
 import { type MediaItem, type PlaybackKind, type SavedMedia } from "./library";
 import { activeLyricIndex, formatTime, type LyricLine } from "./content";
 import { ChromeRows, ChromeTitle, frameTheme, type ChromeRow } from "./tv-chrome";
@@ -31,6 +32,7 @@ interface TvSceneProps {
   description?: string;
   year?: string;
   cache?: ChromeRow["cache"];
+  cacheProgress?: CacheProgress;
   cachedVideo?: SavedMedia;
   onCastOptions?: (entry: SavedMedia) => void;
   onExitMirror?: () => void;
@@ -57,7 +59,7 @@ interface TvSceneProps {
 }
 
 export function TvScene({
-  kind, compact, onLines, onEpisodes, onFullscreen, lineName, cache, cachedVideo, openCache, onCastOptions, onExitMirror,
+  kind, compact, onLines, onEpisodes, onFullscreen, lineName, cache, cacheProgress, cachedVideo, openCache, onCastOptions, onExitMirror,
   title, subtitle, description, year, item, cover, lyrics = [], rows = [], selected = 0,
   startAt, autoPlay, status, error, menuOpen, handle, onMenu, onSelect,
   onLong, onRetry, onPosition, onEnded,
@@ -199,7 +201,7 @@ export function TvScene({
   const cacheAction = item && onLong ? () => onLong(selected) : openCache;
   const actions = <MediaActions lineName={lineName} onLines={onLines}
     onEpisodes={immersive && rows.length ? onEpisodes : undefined}
-    cache={currentCache} onCache={cacheAction} manage={!item} />;
+    cache={currentCache} cacheProgress={cacheProgress} onCache={cacheAction} manage={!item} />;
 
   return <main className={"tv-scene tv-" + kind} aria-label={video ? "流媒体" : "音乐"}
     data-immersive={immersive} data-visible={controlsVisible} data-mirror={mirror}
@@ -212,7 +214,7 @@ export function TvScene({
     {onExitMirror ? <header className="scene-tools mirror-tools" inert={!controlsVisible}>
       <GlassButton className="glass-action" pull={false} onClick={onExitMirror}><X /><span>退出镜像模式</span></GlassButton>
     </header> : <SceneTools key={immersive ? "immersive" : compact ? "touch" : "wide"} video={video} play={play} onMenu={onMenu} fullscreen={fullscreen}
-      cache={currentCache} manage={!item} onCache={!compact ? cacheAction : undefined}
+      cache={currentCache} cacheProgress={cacheProgress} manage={!item} onCache={!compact ? cacheAction : undefined}
       onLines={!compact ? onLines : undefined} onFullscreen={!compact && item ? onFullscreen : undefined}
       onCancelCast={() => player.current?.cancelCast()}
       onCast={video && item ? () => { interact(); player.current?.cast(); } : undefined} />}

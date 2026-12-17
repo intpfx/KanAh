@@ -1,5 +1,7 @@
-// The relay has already resolved upstream URLs. Only follow this one relay session,
-// and persist relative names so playback does not need that session again.
+// Both delivery paths persist relative names so offline playback needs neither
+// a live source nor a relay session.
+import { CacheReadError, directMediaURL, finalMediaURL } from "./cache-source";
+
 const playlistType = "application/vnd.apple.mpegurl";
 const maxPlaylistBytes = 2 * 1024 ** 2;
 const maxPlaylists = 24;
@@ -47,7 +49,8 @@ async function playlistLines(response: Response) {
     reader.releaseLock();
   }
   const length = response.headers.get("Content-Length");
-  if (length !== null && !response.headers.has("Content-Encoding") && Number(length) !== size) {
+  // A CORS playlist can expose the compressed length but hide Content-Encoding.
+  if (response.type !== "cors" && length !== null && !response.headers.has("Content-Encoding") && Number(length) !== size) {
     throw new Error("HLS 清单不完整，请重试。");
   }
   const lines = text.split(/\r\n?|\n/).map(line => line.trim()).filter(Boolean);
@@ -75,6 +78,11 @@ export async function saveHls(
   first: Response,
   read: (url: URL) => Promise<Response>,
   write: (name: string, response: Response) => Promise<void>,
+  options: {
+    direct?: boolean;
+    onParts?: (completed: number, total: number) => void;
+    retryWrite?: (error: unknown) => boolean;
+  } = {},
 ): Promise<void> {
   const session = root.pathname.match(/^\/api\/media\/[a-zA-Z0-9_-]{1,128}\//)?.[0];
   const playlists = new Map<string, string>();
@@ -82,7 +90,12 @@ export async function saveHls(
   const assets = new Map<string, string>();
   let playlistCount = 0;
 
-  function source(value: string) {
+  function source(value: string, base: URL) {
+    if (options.direct) {
+      const url = directMediaURL(value, base);
+      if (!url) throw new CacheReadError("清单包含无法直连的资源地址。");
+      return url;
+    }
     let url: URL | undefined;
     try { if (value && value.length <= 8192) url = new URL(value, root); } catch { /* reject below */ }
     if (!session || !url || !/^https?:$/.test(url.protocol) || url.origin !== root.origin ||
@@ -96,8 +109,9 @@ export async function saveHls(
 
   async function load(url: URL, initial?: Response) {
     const response = initial ?? await read(url);
-    if (response.status !== 200 || !response.body || response.redirected ||
-        (response.url && response.url !== url.href) || response.headers.has("Content-Range") ||
+    const invalidURL = options.direct ? response.url && !directMediaURL(response.url)
+      : response.redirected || (response.url && response.url !== url.href);
+    if (response.status !== 200 || !response.body || invalidURL || response.headers.has("Content-Range") ||
         /^(?:text\/html|application\/json)/i.test(response.headers.get("Content-Type") ?? "")) {
       await response.body?.cancel().catch(() => {});
       throw new Error("无法完整读取 HLS 资源，请刷新后重试。");
@@ -105,8 +119,8 @@ export async function saveHls(
     return response;
   }
 
-  function asset(uri: string) {
-    const url = source(uri);
+  function asset(uri: string, base: URL) {
+    const url = source(uri, base);
     const existing = assets.get(url.href);
     if (existing) return existing;
     if (assets.size >= maxAssets) throw new Error("HLS 分片过多。");
@@ -116,7 +130,7 @@ export async function saveHls(
     return name;
   }
 
-  function keyLine(line: string) {
+  function keyLine(line: string, base: URL) {
     const attrs = attributes(line);
     const method = attrs.get("METHOD");
     const uri = attrs.get("URI");
@@ -124,7 +138,7 @@ export async function saveHls(
     if (method !== "AES-128" || (attrs.get("KEYFORMAT") ?? "identity") !== "identity" || !uri) {
       throw new Error("此 HLS 加密格式不支持缓存。");
     }
-    return attrs.withUri(asset(uri));
+    return attrs.withUri(asset(uri, base));
   }
 
   async function playlist(url: URL, initial?: Response): Promise<string> {
@@ -136,34 +150,37 @@ export async function saveHls(
     visiting.add(url.href);
     const index = playlistCount++;
     const name = index ? "list-" + index + ".m3u8" : "index.m3u8";
-    const lines = await playlistLines(await load(url, initial));
+    const response = await load(url, initial);
+    // Relative variants, keys and segments belong to the *final* manifest URL.
+    const base = finalMediaURL(response, url);
+    const lines = await playlistLines(response);
     const variant = selectVariant(lines);
     const output: string[] = [];
     if (variant) {
       for (const line of lines) {
         if (commonTag.test(line)) output.push(line);
-        if (line.startsWith("#EXT-X-SESSION-KEY:")) output.push(keyLine(line));
+        if (line.startsWith("#EXT-X-SESSION-KEY:")) output.push(keyLine(line, base));
         if (!line.startsWith("#EXT-X-MEDIA:")) continue;
         const attrs = attributes(line);
         const type = attrs.get("TYPE");
         if (!type || !attrs.get("GROUP-ID") || variant.attrs.get(type) !== attrs.get("GROUP-ID")) continue;
         const uri = attrs.get("URI");
-        output.push(uri === undefined ? line : attrs.withUri(await playlist(source(uri))));
+        output.push(uri === undefined ? line : attrs.withUri(await playlist(source(uri, base))));
       }
-      output.push(variant.line, await playlist(source(variant.uri)));
+      output.push(variant.line, await playlist(source(variant.uri, base)));
     } else {
       if (!lines.includes("#EXT-X-ENDLIST")) throw new Error("直播流无法缓存，请选择点播视频。");
       let segments = 0;
       for (const line of lines) {
         if (!line.startsWith("#")) {
           // Save a shared byte-range resource once, including its initialization bytes.
-          output.push(asset(line));
+          output.push(asset(line, base));
           segments++;
         } else if (line.startsWith("#EXT-X-KEY:")) {
-          output.push(keyLine(line));
+          output.push(keyLine(line, base));
         } else if (line.startsWith("#EXT-X-MAP:")) {
           const attrs = attributes(line);
-          output.push(attrs.withUri(asset(attrs.get("URI") ?? "")));
+          output.push(attrs.withUri(asset(attrs.get("URI") ?? "", base)));
         } else if (commonTag.test(line) || mediaTag.test(line)) {
           output.push(line);
         }
@@ -176,19 +193,29 @@ export async function saveHls(
     return name;
   }
 
-  await playlist(source(root.href), first);
+  await playlist(source(root.href, root), first);
   const pending = assets.entries();
+  let completed = 0;
+  options.onParts?.(0, assets.size);
   let failure: { cause: unknown } | undefined;
   async function worker() {
     try {
       for (const [href, name] of pending) {
         if (failure) break;
-        const response = await load(new URL(href));
-        if (failure) {
-          await response.body?.cancel().catch(() => {});
-          break;
+        for (let attempt = 0; ; attempt++) {
+          const response = await load(new URL(href));
+          if (failure) {
+            await response.body?.cancel().catch(() => {});
+            return;
+          }
+          try {
+            await write(name, response);
+            options.onParts?.(++completed, assets.size);
+            break;
+          } catch (error) {
+            if (failure || attempt >= 1 || !options.retryWrite?.(error)) throw error;
+          }
         }
-        await write(name, response);
       }
     } catch (cause) {
       failure ??= { cause };

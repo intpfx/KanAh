@@ -4,6 +4,7 @@ import {
   Minimize, Pause, Play, RectangleHorizontal, RotateCcw, RotateCw, Search, Volume2, X,
 } from "lucide-react";
 import { formatTime } from "./content";
+import { describeCacheProgress, type CacheProgress } from "./cache-progress";
 import { GlassButton, GlassPane } from "./glass";
 import { sliderValue } from "./playback-ui";
 import type { PlayerState } from "./player";
@@ -30,13 +31,33 @@ export function CacheCastDialog({ onMirror, onRelay, onClose }: {
   </Dialog>;
 }
 
-function cacheLabel(cache: ChromeRow["cache"], manage: boolean) {
-  if (manage) return "缓存管理";
-  return cache === "saving" ? "缓存中" : cache === "saved" ? "已缓存" : "缓存";
+interface CacheActionProps {
+  cache?: ChromeRow["cache"];
+  cacheProgress?: CacheProgress;
+  manage: boolean;
+  onCache?: () => void;
 }
 
-export function SceneTools({ video, play, onMenu, cache, manage, onCache, onCast, onCancelCast, onLines, onFullscreen, fullscreen }: {
-  cache?: ChromeRow["cache"]; manage: boolean; onCache?: () => void;
+// Keep changing counters inside one component so GlassSwap doesn't replay its entrance on every chunk.
+function CacheCaption({ task, label }: { task?: ReturnType<typeof describeCacheProgress>; label: string }) {
+  return task ? <span className="cache-readout">{task.phase}<strong>{task.metric}</strong></span> : <span>{label}</span>;
+}
+
+function CacheAction({ cache, cacheProgress, manage, onCache, glass }: CacheActionProps & { glass?: boolean }) {
+  if (!onCache) return null;
+  const task = !manage && cache === "saving" ? describeCacheProgress(cacheProgress) : undefined;
+  const label = manage ? "缓存管理" : cache === "saved" ? "已缓存" : "缓存";
+  const hint = task && `${task.phase} ${task.metric}，查看缓存管理`;
+  const icon = task ? <LoaderCircle className="spinner" /> : cache === "saved" ? <CheckCheck /> : <Download />;
+  const caption = <CacheCaption task={task} label={label} />;
+  return glass
+    ? <GlassButton className="glass-action cache-action" pull={false} onClick={onCache} aria-label={hint} title={hint}>
+        {icon}{caption}
+      </GlassButton>
+    : <button className="cache-action" type="button" onClick={onCache} aria-label={hint}>{icon}{caption}</button>;
+}
+
+export function SceneTools({ video, play, onMenu, onCast, onCancelCast, onLines, onFullscreen, fullscreen, ...cacheAction }: CacheActionProps & {
   video: boolean; play: PlayerState; onMenu: () => void; onCast?: () => void;
   onCancelCast?: () => void; onLines?: () => void; onFullscreen?: () => void; fullscreen: boolean;
 }) {
@@ -44,16 +65,13 @@ export function SceneTools({ video, play, onMenu, cache, manage, onCache, onCast
   const casting = play.cast === "connecting";
   const preparing = play.relay === "preparing";
   const text = connected ? "投屏中" : casting ? "连接中" : preparing ? "取消中转"
-    : play.relay === "ready" ? "选择电视" : cache === "saved" ? "投屏缓存" : "投屏";
+    : play.relay === "ready" ? "选择电视" : cacheAction.cache === "saved" ? "投屏缓存" : "投屏";
   return <header className="scene-tools">
     <button type="button" className="search-launch" data-glass-host="" aria-haspopup="dialog"
       title="打开菜单 · M" onClick={onMenu}>
       <GlassPane /><Search size={20} /><span>{video ? "搜索影视" : "搜索歌曲或歌手"}</span>
     </button>
-    {onCache && <GlassButton className="glass-action cache-action" pull={false} onClick={onCache}>
-      {cache === "saving" ? <LoaderCircle className="spinner" /> : cache === "saved" ? <CheckCheck /> : <Download />}
-      <span>{cacheLabel(cache, manage)}</span>
-    </GlassButton>}
+    <CacheAction glass {...cacheAction} />
     {onLines && <GlassButton className="glass-action desktop-tool" pull={false} onClick={onLines}
       aria-label="播放线路与来源" title="播放线路与来源 · L"><Layers /></GlassButton>}
     {onCast && <GlassButton className="glass-action cast-action" pull={false} onClick={onCast}
@@ -92,19 +110,15 @@ export function EpisodeGrid({ rows, selected, onPick }: {
   </div>;
 }
 
-export function MediaActions({ lineName, cache, manage, onLines, onEpisodes, onCache }: {
-  lineName?: string; cache?: ChromeRow["cache"]; manage: boolean; onLines?: () => void;
-  onEpisodes?: () => void; onCache?: () => void;
+export function MediaActions({ lineName, onLines, onEpisodes, ...cacheAction }: CacheActionProps & {
+  lineName?: string; onLines?: () => void; onEpisodes?: () => void;
 }) {
   return <div className="media-actions">
     {onEpisodes && <button type="button" onClick={onEpisodes}><ListVideo />选集</button>}
     {onLines && <button type="button" onClick={onLines} aria-label="切换线路">
       <Layers /><span>{lineName || "线路"}</span>
     </button>}
-    {onCache && <button className="cache-action" type="button" onClick={onCache}>
-      {cache === "saved" ? <CheckCheck /> : <Download />}
-      {cacheLabel(cache, manage)}
-    </button>}
+    <CacheAction {...cacheAction} />
   </div>;
 }
 
