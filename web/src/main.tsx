@@ -10,9 +10,12 @@ import {
   searchTracks, trackAssets, trackItem, withBuiltinSources, withSavedPlayback, type CacheInfo, type MediaItem,
   type Progress, type SavedMedia, type View,
 } from "./library";
+import { TouchNav, useMediaQuery } from "./glass";
+import { equivalentEpisode, toggleFullscreen } from "./playback-ui";
+import { EpisodeGrid } from "./playback-controls";
 import { SearchDialog } from "./search";
 import { SourceDialog, type SourceTab } from "./settings";
-import { TvIcon, type ChromeRow } from "./tv-chrome";
+import type { ChromeRow } from "./tv-chrome";
 import { TvScene, type SceneHandle } from "./tv-scenes";
 import { TvSettings } from "./tv-settings";
 import { Dialog, errorText } from "./ui";
@@ -50,6 +53,7 @@ function recoverRecords<T extends { item: MediaItem }>(name: string): Record<str
 const directions = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right" } as const;
 
 function App() {
+  const compact = useMediaQuery("(max-width: 760px), (pointer: coarse), (hover: none) and (max-width: 1100px)");
   const [view, setView] = useState<View>(getView);
   const viewRef = useRef(view);
   const [library, setLibrary] = useState(getLibrary);
@@ -58,23 +62,25 @@ function App() {
   const [music, setMusic] = useState<MusicSession | null>(null);
   const [vodState, setVodState] = useState({ busy: "", error: "" });
   const [musicState, setMusicState] = useState({ busy: "", error: "" });
+  const retryMovie = useRef<(() => void) | undefined>(undefined);
   const vodRequest = useRef<AbortController | undefined>(undefined);
   const musicRequest = useRef<AbortController | undefined>(undefined);
   const [progress, setProgress] = useState(() => recoverRecords<Progress>("progress"));
   const progressRef = useRef(progress);
+  const [cacheEnabled, setCacheEnabled] = useState(false);
   const [saved, setSaved] = useState(() => recoverRecords<SavedMedia>("saved"));
   const savedRef = useRef(saved);
   const [pending, setPending] = useState(new Set<string>());
   const activeSaves = useRef(new Set<string>());
   const [menu, setMenu] = useState(false);
   const [settings, setSettings] = useState<SourceTab>();
-  const [lineMenu, setLineMenu] = useState(false);
+  const [panel, setPanel] = useState<"lines" | "episodes">();
   const [message, setMessage] = useState("");
   const scene = useRef<SceneHandle>(null);
   const opened = useRef(new Set<View>());
-  const overlay = menu || Boolean(settings) || lineMenu;
-  const keyboardState = useRef({ overlay, lineMenu, settings, menu, view });
-  keyboardState.current = { overlay, lineMenu, settings, menu, view };
+  const overlay = menu || Boolean(settings || panel);
+  const keyboardState = useRef({ overlay, view });
+  keyboardState.current = { overlay, view };
   const confirm = useRef<{ timer: ReturnType<typeof setTimeout>; long: boolean } | null>(null);
 
   const recent = useMemo(() => Object.values(progress).filter(entry => entry.item.kind === "vod")
@@ -108,7 +114,7 @@ function App() {
   function route(next: View) {
     setMenu(false);
     setSettings(undefined);
-    setLineMenu(false);
+    setPanel(undefined);
     updateRoute(next);
     if (location.hash !== "#" + next) location.hash = next;
   }
@@ -124,12 +130,13 @@ function App() {
     const hash = () => {
       if (location.hash === "#live") { route("vod"); return; }
       if (!/^#(?:vod|music|settings)$/.test(location.hash)) return;
-      updateRoute(getView());
+      route(getView());
     };
     const keyDown = (event: KeyboardEvent) => {
       const state = keyboardState.current;
       const target = event.target instanceof HTMLElement ? event.target : null;
-      const typing = !!target?.closest("input, textarea, select, [contenteditable]");
+      const typing = !!target?.closest('input:not([type="range"]), textarea, select, [contenteditable]');
+      if (event.isComposing || event.defaultPrevented) return;
       const toggleMenu = event.key === "ContextMenu" || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")
         || (!typing && !event.metaKey && !event.ctrlKey && (event.key.toLowerCase() === "m" || event.key === "/"));
       if (toggleMenu) {
@@ -137,21 +144,23 @@ function App() {
         if (event.repeat) return;
         removeKeyPress();
         setSettings(undefined);
-        setLineMenu(false);
+        setPanel(undefined);
         setMenu(value => !value);
         return;
       }
-      if (state.overlay || typing || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+      if (state.overlay || typing || event.metaKey || event.ctrlKey || event.altKey) return;
       if (event.key.toLowerCase() === "f") {
         event.preventDefault();
-        if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
-        else void document.documentElement.requestFullscreen?.().catch(() => {});
+        void toggleFullscreen().catch(() => setMessage("当前浏览器不支持全屏。"));
         return;
       }
       if (state.view === "settings") {
         if (event.key === "Escape") { event.preventDefault(); setMenu(true); }
         return;
       }
+      if ((target?.matches('input[type="range"]') && event.key.startsWith("Arrow")) ||
+        target?.closest('[role="radiogroup"]') ||
+        ((event.key === "Enter" || event.key === " ") && target?.closest("button:not([data-stage],.tv-row,.tv-lyric), a"))) return;
       const direction = directions[event.key as keyof typeof directions];
       if (direction) {
         event.preventDefault();
@@ -161,14 +170,14 @@ function App() {
         scene.current?.back();
       } else if (event.key.toLowerCase() === "l" && state.view === "vod") {
         event.preventDefault();
-        setLineMenu(true);
+        setPanel("lines");
       } else if (event.key.toLowerCase() === "c") {
         event.preventDefault();
         if (!event.repeat) scene.current?.longConfirm();
       } else if (event.key === " " || event.key === "MediaPlayPause") {
         event.preventDefault();
         if (!event.repeat) scene.current?.toggle();
-      } else if (event.key === "Enter" && !target?.closest("a, [data-open-menu]")) {
+      } else if (event.key === "Enter") {
         event.preventDefault();
         if (event.repeat || confirm.current) return;
         const timer = setTimeout(() => {
@@ -256,7 +265,11 @@ function App() {
       }
       if (waiting.length && !abort.signal.aborted) timer = setTimeout(() => void reconcile(waiting), 2200);
     };
-    void reconcile(Object.values(savedRef.current));
+    void api<{ mediaCache: boolean }>("/api/capabilities", { signal: abort.signal }).then(capabilities => {
+      if (abort.signal.aborted || !capabilities.mediaCache) return;
+      setCacheEnabled(true);
+      return reconcile(Object.values(savedRef.current));
+    }).catch(() => { /* Playback remains usable without the optional cache service. */ });
     return () => { clearTimeout(timer); abort.abort(); };
   }, []);
 
@@ -311,6 +324,7 @@ function App() {
     opened.current.add("vod");
     route("vod");
     const request = beginVod();
+    retryMovie.current = () => void openMovie(sourceId, summary, autoPlay, requested);
     const existing = requested && savedRef.current[requested.key];
     const cached: FilmSession | null = requested && existing?.path ? {
       sourceId, details: { ...summary, lines: [] }, line: 0, episode: 0, item: requested,
@@ -348,6 +362,7 @@ function App() {
   }
 
   async function loadFilmLanding() {
+    retryMovie.current = undefined;
     opened.current.add("vod");
     const request = beginVod();
     setVodState({ busy: "正在加载影视…", error: "" });
@@ -423,9 +438,9 @@ function App() {
     void connectMusic(request, async () => {
       const saved = Object.values(savedRef.current).flatMap(entry => entry.item.track && entry.path ? [entry.item.track] : []);
       const results = saved.length ? saved : (await searchTracks(Math.random() < 0.5 ? "热歌" : "新歌", 1, request.signal)).tracks;
-      if (!results.length) throw new Error("暂无可播放歌曲，请使用全局搜索");
+      if (!results.length) throw new Error("暂无可播放歌曲，请搜索歌名或歌手。");
       const selected = results[Math.floor(Math.random() * results.length)];
-      await prepareMusic(selected, results, true, request);
+      await prepareMusic(selected, results, false, request);
     });
   }
 
@@ -499,6 +514,10 @@ function App() {
     else if (entry.item.track) openMusic(entry.item.track);
   }
 
+  function cacheState(key: string): ChromeRow["cache"] {
+    return saved[key]?.path ? "saved" : pending.has(key) ? "saving" : undefined;
+  }
+
   const filmEpisodes = film?.details.lines[film.line]?.episodes ?? [];
   const rows: ChromeRow[] = film ? filmEpisodes.map((episode, index) => {
     const item = episodeItem(library, film.details, film.sourceId, film.line, index);
@@ -506,51 +525,69 @@ function App() {
     return {
       id: episode.id, title: episode.label,
       progress: watched?.duration ? Math.max(0, Math.min(watched.position / watched.duration, 1)) : 0,
-      cache: saved[item.key]?.path ? "saved" : pending.has(item.key) ? "saving" : undefined,
+      cache: cacheState(item.key),
     };
   }) : [];
   const onMenu = () => setMenu(true);
+  const pickEpisode = (index: number) => {
+    setPanel(undefined);
+    if (film && filmEpisodes[index]) selectEpisode(film.sourceId, film.details, film.line, index, true);
+  };
+  const fullscreen = () => void toggleFullscreen().catch(() => setMessage("当前浏览器不支持全屏。"));
+  const openLines = () => setPanel("lines");
 
-  return <div className="tv-app" onContextMenu={event => {
-    if (overlay || (event.target instanceof HTMLElement && event.target.closest("input,textarea"))) return;
+  return <div className="tv-app" data-compact={compact} onContextMenu={event => {
+    if (overlay || compact || (event.target instanceof HTMLElement && event.target.closest("input,textarea"))) return;
     event.preventDefault();
     onMenu();
   }}>
-    {view === "vod" && <TvScene kind="vod" handle={scene} menuOpen={overlay} onMenu={onMenu}
+    {view === "vod" && <TvScene kind="vod" handle={scene} compact={compact}
+      onFullscreen={fullscreen} onLines={openLines} onEpisodes={() => setPanel("episodes")}
+      lineName={film?.details.lines[film.line]?.label}
+      description={film?.details.description} year={film?.details.year}
+      menuOpen={overlay} onMenu={onMenu}
       title={film?.item.title} rows={rows} selected={film?.episode} item={film?.playable}
       startAt={film ? (film.autoPlay ? film.startAt : resumeAt(film.item.key)) : undefined}
       autoPlay={film?.autoPlay} status={vodState.busy} error={vodState.error}
-      onRetry={() => void loadFilmLanding()} onPosition={film && ((time, duration, end) => remember(film.item, time, duration, end)) || undefined}
-      onSelect={index => { if (film) selectEpisode(film.sourceId, film.details, film.line, index, true); }}
-      onLong={film ? index => {
+      onRetry={retryMovie.current ?? (() => void loadFilmLanding())} onPosition={film && ((time, duration, end) => remember(film.item, time, duration, end)) || undefined}
+      onSelect={pickEpisode}
+      onLong={cacheEnabled && film ? index => {
         if (filmEpisodes[index]) void saveCache(episodeItem(library, film.details, film.sourceId, film.line, index));
       } : undefined}
       onEnded={film && film.episode + 1 < filmEpisodes.length
         ? () => selectEpisode(film.sourceId, film.details, film.line, film.episode + 1, true) : undefined} />}
-    {view === "music" && <TvScene kind="music" handle={scene} menuOpen={overlay} onMenu={onMenu}
+    {view === "music" && <TvScene kind="music" handle={scene} compact={compact} menuOpen={overlay} onMenu={onMenu}
+      cache={music ? cacheState(music.item.key) : undefined}
       title={music?.track.title} subtitle={music?.track.artist} cover={music?.displayCover} lyrics={lyrics}
       item={music?.playable} startAt={music ? (music.autoPlay ? music.startAt : resumeAt(music.item.key)) : undefined}
       autoPlay={music?.autoPlay} status={musicState.busy} error={musicState.error}
       onRetry={() => music ? openMusic(music.track, music.queue) : loadMusicLanding()}
-      onLong={music ? () => void saveCache(music.item, music.assets) : undefined}
+      onLong={cacheEnabled && music ? () => void saveCache(music.item, music.assets) : undefined}
       onPosition={music ? (time, duration, end) => remember(music.item, time, duration, end) : undefined}
       onEnded={music ? () => {
         const index = music.queue.findIndex(track => track.id === music.track.id);
         if (index >= 0 && index + 1 < music.queue.length) openMusic(music.queue[index + 1], music.queue);
       } : undefined} />}
-    {view === "settings" && <TvSettings library={library} blocked={overlay} onSettings={setSettings} />}
-    <button className="tv-menu-trigger" data-open-menu type="button" aria-label="打开菜单" title="菜单 · M" onClick={onMenu}>
-      <TvIcon name="search" />
-    </button>
+    {view === "settings" && <TvSettings cacheEnabled={cacheEnabled} library={library} blocked={overlay} onSettings={setSettings} />}
+    {compact && <TouchNav view={view} onRoute={route} />}
+    {!compact && view === "settings" && <button type="button" className="settings-menu" onClick={onMenu}>切换页面</button>}
     {menu && <SearchDialog view={view} library={library} recent={recent} onClose={() => setMenu(false)} onRoute={route}
       onMovie={(source, info) => void openMovie(source, info)} onResume={entry => openStoredFilm(entry.item)}
       onTrack={(track, queue) => openMusic(track, queue)} />}
-    {settings && <SourceDialog initialTab={settings} library={library} saved={saved} pending={pending}
+    {settings && <SourceDialog cacheEnabled={cacheEnabled} initialTab={settings} library={library} saved={saved} pending={pending}
       onChange={changeLibrary} onRemoveCache={removeCache} onPlayCache={playCache} onClose={() => setSettings(undefined)} />}
-    {lineMenu && <Dialog title="播放线路与来源" className="tv-lines-dialog" onClose={() => setLineMenu(false)}>
+    {panel === "episodes" && <Dialog title="选集" onClose={() => setPanel(undefined)}>
+      <EpisodeGrid rows={rows} selected={film?.episode ?? 0} onPick={pickEpisode} />
+    </Dialog>}
+    {panel === "lines" && <Dialog title="播放线路与来源" className="tv-lines-dialog" onClose={() => setPanel(undefined)}>
       <div className="tv-options">
         {film?.details.lines.map((line, index) => <button key={line.id} type="button" aria-current={index === film.line ? "true" : undefined}
-          onClick={() => { setLineMenu(false); selectEpisode(film.sourceId, film.details, index, 0, false); }}>{line.label}</button>)}
+          disabled={!line.episodes.length} onClick={() => {
+            setPanel(undefined);
+            if (index === film.line) return;
+            const next = equivalentEpisode(film.details.lines[film.line], film.episode, line);
+            if (next !== undefined) selectEpisode(film.sourceId, film.details, index, next, false);
+          }}>{line.label}</button>)}
         <button type="button" onClick={() => route("settings")}>影视来源…</button>
       </div>
     </Dialog>}

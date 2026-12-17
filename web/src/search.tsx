@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { localMovies, matches, type Library, type MovieInfo, type Track } from "./content";
 import { movieCatalog, searchTracks, type Progress, type View } from "./library";
+import { CircleX, Search, X } from "lucide-react";
+import { GlassPane, useDialogViewport } from "./glass";
 import { TvIcon } from "./tv-chrome";
 
 type MovieMatch = { sourceId: string; subtitle: string; movie: MovieInfo; progress?: Progress };
-const destinations = [["settings", "设置"], ["vod", "流媒体"], ["music", "音乐"]] as const;
+const destinations = [["settings", "设置"], ["vod", "影视"], ["music", "音乐"]] as const;
 
 export function SearchDialog({ view, library, recent, onClose, onRoute, onMovie, onResume, onTrack }: {
   view: View; library: Library; recent: Progress[]; onClose: () => void;
@@ -17,18 +19,20 @@ export function SearchDialog({ view, library, recent, onClose, onRoute, onMovie,
   const results = useRef<HTMLDivElement>(null);
   const lastFocus = useRef<HTMLElement | null>(null);
   const [typed, setTyped] = useState("");
+  const [composing, setComposing] = useState(false);
+  useDialogViewport();
   const [movies, setMovies] = useState<MovieMatch[]>([]);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [status, setStatus] = useState("");
   const query = typed.trim();
   const enabled = view === "vod" || view === "music";
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = root.current;
     if (!dialog) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialog.showModal();
-    lastFocus.current = nav.current?.querySelector('[aria-current="page"]') ?? null;
+    lastFocus.current = input.current ?? nav.current?.querySelector('[aria-current="page"]') ?? null;
     lastFocus.current?.focus();
     return () => {
       dialog.close();
@@ -40,7 +44,8 @@ export function SearchDialog({ view, library, recent, onClose, onRoute, onMovie,
     setMovies([]);
     setTracks([]);
     setStatus("");
-    if (!query || !enabled) return;
+    if (results.current) results.current.scrollTop = 0;
+    if (!query || !enabled || composing) return;
     const abort = new AbortController();
     setStatus("正在搜索…");
     const timer = setTimeout(async () => {
@@ -53,21 +58,23 @@ export function SearchDialog({ view, library, recent, onClose, onRoute, onMovie,
         let count = local.length;
         for (let start = 0; start < sources.length && !abort.signal.aborted; start += 4) {
           const batch = sources.slice(start, start + 4);
-          const found = await Promise.allSettled(batch.map(source => movieCatalog(source, query, "", 1, abort.signal)));
+          await Promise.all(batch.map(async source => {
+            try {
+              const result = await movieCatalog(source, query, "", 1, abort.signal);
+              if (abort.signal.aborted) return;
+              const entries = result.items.slice(0, 12).map(movie => ({
+                sourceId: source.id, movie, subtitle: [source.name, movie.year, movie.remarks].filter(Boolean).join(" · "),
+              }));
+              count += entries.length;
+              setMovies(previous => [...previous, ...entries]);
+            } catch { failed.push(source.name); }
+          }));
           if (abort.signal.aborted) return;
-          const entries = found.flatMap((result, index) => {
-            const source = batch[index];
-            if (result.status === "rejected") { failed.push(source.name); return []; }
-            return result.value.items.slice(0, 12).map(movie => ({
-              sourceId: source.id, movie, subtitle: [source.name, movie.year, movie.remarks].filter(Boolean).join(" · "),
-            }));
-          });
-          count += entries.length;
-          setMovies(previous => [...previous, ...entries]);
         }
         setStatus(failed.length ? "暂不可用：" + failed.join("、") : count ? "" : "未找到影视");
       } else {
         const local = library.tracks.filter(track => matches(query, track.title, track.artist));
+        setTracks(local);
         try {
           const result = await searchTracks(query, 1, abort.signal);
           if (abort.signal.aborted) return;
@@ -83,7 +90,7 @@ export function SearchDialog({ view, library, recent, onClose, onRoute, onMovie,
       }
     }, 250);
     return () => { clearTimeout(timer); abort.abort(); };
-  }, [query, view, enabled, library]);
+  }, [query, view, enabled, library, composing]);
 
   function key(event: KeyboardEvent<HTMLDialogElement>) {
     if (event.nativeEvent.isComposing) return;
@@ -96,6 +103,8 @@ export function SearchDialog({ view, library, recent, onClose, onRoute, onMovie,
     let next: HTMLElement | null | undefined;
     if (position >= 0) {
       if (event.key === "ArrowDown") next = rows[0];
+      if (element === input.current && event.key === "ArrowRight" &&
+        input.current?.selectionStart === typed.length && input.current.selectionEnd === typed.length) next = buttons[0];
       if (element !== input.current) {
         if (event.key === "ArrowLeft") next = toolbar[position - 1];
         if (event.key === "ArrowRight") next = toolbar[position + 1];
@@ -119,45 +128,64 @@ export function SearchDialog({ view, library, recent, onClose, onRoute, onMovie,
         progress,
       }];
     }) : [];
-  const visibleMovies = query ? movies : history;
-  const hasResults = !!(visibleMovies.length || tracks.length || status);
+  const localLinks: MovieMatch[] = !query && view === "vod"
+    ? library.movies.filter(movie => !history.some(item => item.sourceId === localMovies && item.movie.id === movie.id))
+      .map(movie => ({ movie, sourceId: localMovies, subtitle: "视频链接" })) : [];
+  const visibleMovies = query ? movies : [...history, ...localLinks];
+  const visibleTracks = !query && view === "music" ? library.tracks : tracks;
+  const hasResults = !!(visibleMovies.length || visibleTracks.length || status);
 
   return <dialog ref={root} className="tv-menu-modal" aria-label="全局搜索"
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === event.currentTarget) onClose(); }}
     onKeyDown={key}>
-    <div className={"tv-menu-surface " + (enabled ? "has-search" : "")}>
+    <div data-glass-host="" className={"tv-menu-surface " + (enabled ? "has-search" : "")}
+      data-expanded={hasResults}>
+      <GlassPane expanded={hasResults} />
       <div className="tv-menu-toolbar">
         {enabled && <form className="tv-search-form" onSubmit={event => {
           event.preventDefault();
-          results.current?.querySelector("button")?.focus();
+          if (!composing) {
+            input.current?.blur();
+            results.current?.querySelector("button")?.focus({ preventScroll: true });
+          }
         }}>
-          <TvIcon name="search" />
+          <Search size={21} aria-hidden="true" />
           <input ref={input} type="search" aria-label={view === "vod" ? "搜索影视" : "搜索歌曲或歌手"}
             placeholder={view === "vod" ? "搜索影视" : "搜索歌曲或歌手"}
+            autoComplete="off" autoCapitalize="none" enterKeyHint="search" spellCheck={false}
+            onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
             value={typed} maxLength={120} onChange={event => setTyped(event.target.value)}
             onFocus={event => lastFocus.current = event.currentTarget} />
+          {typed && <button type="button" className="search-clear" aria-label="清空搜索" onClick={() => {
+            setTyped("");
+            input.current?.focus();
+          }}><CircleX size={19} /></button>}
         </form>}
         <div className="tv-menu-nav" ref={nav} aria-label="页面">
           {destinations.map(([id, label]) => <button type="button" key={id} aria-current={view === id ? "page" : undefined}
             aria-label={label} title={label} onFocus={event => lastFocus.current = event.currentTarget}
-            onClick={() => { onClose(); onRoute(id); }}><TvIcon name={id} /></button>)}
+            onClick={() => { onClose(); onRoute(id); }}><TvIcon name={id} /><span>{label}</span></button>)}
         </div>
+        <button className="search-close" type="button" aria-label="关闭搜索" onClick={onClose}><X size={21} /></button>
       </div>
       {enabled && <div className={"tv-menu-expansion " + (hasResults ? "expanded" : "")} inert={!hasResults}>
         <div className="tv-result-panel">
-          {history.length > 0 && <h2>最近观看</h2>}
           <div className="tv-results" ref={results}>
-            {visibleMovies.map(({ sourceId, movie, subtitle, progress }) =>
-              <Result key={progress?.item.key || sourceId + ":" + movie.id} title={movie.title}
-                subtitle={subtitle} picture={movie.poster} film onClick={() => {
+            {history.length > 0 && <h2>最近观看</h2>}
+            {visibleMovies.map(({ sourceId, movie, subtitle, progress }, index) =>
+              <Fragment key={progress?.item.key || sourceId + ":" + movie.id}>
+                {!query && index === history.length && <h2>视频链接</h2>}
+                <Result title={movie.title} subtitle={subtitle} picture={movie.poster} film onClick={() => {
                   onClose();
                   if (progress) onResume(progress); else onMovie(sourceId, movie);
-                }} />)}
-            {tracks.map(track => <Result key={track.id} title={track.title} subtitle={track.artist}
-              picture={track.cover} onClick={() => { onClose(); onTrack(track, tracks); }} />)}
+                }} />
+              </Fragment>)}
+            {!query && visibleTracks.length > 0 && <h2>歌曲链接</h2>}
+            {visibleTracks.map(track => <Result key={track.id} title={track.title} subtitle={track.artist}
+              picture={track.cover} onClick={() => { onClose(); onTrack(track, visibleTracks); }} />)}
+            {status && <p className="tv-search-status" role="status">{status}</p>}
           </div>
-          {status && <p className="tv-search-status" role="status">{status}</p>}
         </div>
       </div>}
     </div>

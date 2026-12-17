@@ -1,0 +1,132 @@
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  Cast, Check, CheckCheck, Download, Layers, ListVideo, LoaderCircle, Maximize,
+  Minimize, Pause, Play, RotateCcw, RotateCw, Search, Volume2,
+} from "lucide-react";
+import { formatTime } from "./content";
+import { GlassButton, GlassPane } from "./glass";
+import { sliderValue } from "./playback-ui";
+import type { PlayerState } from "./player";
+import type { ChromeRow } from "./tv-chrome";
+
+export function SceneTools({ video, play, onMenu, onCast, onLines, onFullscreen, fullscreen }: {
+  video: boolean; play: PlayerState; onMenu: () => void; onCast?: () => void;
+  onLines?: () => void; onFullscreen?: () => void; fullscreen: boolean;
+}) {
+  const connected = play.cast === "connected";
+  const casting = play.cast === "connecting";
+  const text = connected ? "投屏中" : casting ? "连接中" : "投屏";
+  return <header className="scene-tools">
+    <button type="button" className="search-launch" data-glass-host="" aria-haspopup="dialog"
+      title="打开菜单 · M" onClick={onMenu}>
+      <GlassPane /><Search size={20} /><span>{video ? "搜索影视" : "搜索歌曲或歌手"}</span>
+    </button>
+    {onLines && <GlassButton className="glass-action desktop-tool" pull={false} onClick={onLines}
+      aria-label="播放线路与来源" title="播放线路与来源 · L"><Layers /></GlassButton>}
+    {onCast && <GlassButton className="glass-action cast-action" pull={false} onClick={onCast}
+      aria-pressed={connected} aria-busy={casting} title={connected ? "切换或断开投屏" : "投屏到电视"}>
+      {casting ? <LoaderCircle className="spinner" /> : <Cast />}<span>{text}</span>
+    </GlassButton>}
+    {onFullscreen && <GlassButton className="glass-action desktop-tool" pull={false}
+      aria-label={fullscreen ? "退出全屏" : "全屏"} onClick={onFullscreen}>
+      {fullscreen ? <Minimize /> : <Maximize />}
+    </GlassButton>}
+  </header>;
+}
+
+export function EpisodeGrid({ rows, selected, onPick }: {
+  rows: ChromeRow[]; selected: number; onPick: (index: number) => void;
+}) {
+  const current = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const button = current.current;
+    if (!button) return;
+    if (button.closest("dialog[open]")) button.focus({ preventScroll: true });
+    button.scrollIntoView({ block: "nearest" });
+  }, [selected, rows.length]);
+  return <div className="episodes">
+    {rows.map((row, index) => <button type="button" key={row.id}
+      ref={selected === index ? current : undefined}
+      title={row.title} aria-current={selected === index ? "true" : undefined} onClick={() => onPick(index)}>
+      {selected === index && <Play size={13} fill="currentColor" />}
+      <span>{row.title}</span>
+      {row.cache === "saved" && <Check aria-label="已缓存" size={15} />}
+      {row.cache === "saving" && <LoaderCircle className="spinner" aria-label="正在缓存" size={15} />}
+      {!!row.progress && <i style={{ width: (row.progress * 100) + "%" }} />}
+    </button>)}
+  </div>;
+}
+
+export function MediaActions({ lineName, cache, onLines, onEpisodes, onCache }: {
+  lineName?: string; cache?: ChromeRow["cache"]; onLines?: () => void;
+  onEpisodes?: () => void; onCache?: () => void;
+}) {
+  return <div className="media-actions">
+    {onEpisodes && <button type="button" onClick={onEpisodes}><ListVideo />选集</button>}
+    {onLines && <button type="button" onClick={onLines} aria-label="切换线路">
+      <Layers /><span>{lineName || "线路"}</span>
+    </button>}
+    {onCache && <button type="button" disabled={cache === "saving"} onClick={onCache}>
+      {cache === "saved" ? <CheckCheck /> : <Download />}
+      {cache === "saving" ? "缓存中" : cache === "saved" ? "已缓存" : "缓存"}
+    </button>}
+  </div>;
+}
+
+export function Transport({ play, toggle, step }: {
+  play: PlayerState; toggle: () => void; step: (seconds: number) => void;
+}) {
+  const playing = play.phase === "playing" || play.phase === "buffering";
+  const label = play.mutedStart ? "开启声音" : playing ? "暂停" : "播放";
+  const Icon = play.mutedStart ? Volume2 : playing ? Pause : Play;
+  return <div className="transport">
+    <button type="button" aria-label="快退 10 秒" disabled={!play.duration} onClick={() => step(-10)}>
+      <RotateCcw /><span>10</span>
+    </button>
+    <button type="button" aria-label={label} className="toggle-play" onClick={toggle}>
+      <Icon fill={play.mutedStart ? "none" : "currentColor"} />
+    </button>
+    <button type="button" aria-label="快进 10 秒" disabled={!play.duration} onClick={() => step(10)}>
+      <RotateCw /><span>10</span>
+    </button>
+  </div>;
+}
+
+export function Timeline({ play, seek, onDrag }: {
+  play: PlayerState; seek: (time: number) => void; onDrag: (dragging: boolean) => void;
+}) {
+  const [preview, setPreview] = useState<number>();
+  const drag = useRef<number | null>(null);
+  const duration = play.duration;
+  const time = sliderValue(preview ?? play.position, duration);
+  const fraction = duration ? time / duration : 0;
+  function finish() {
+    drag.current = null;
+    setPreview(undefined);
+    onDrag(false);
+  }
+  return <div className="timeline">
+    <span>{formatTime(time)}</span>
+    <input type="range" aria-label="播放进度" aria-valuetext={formatTime(time)} min="0" max={duration || 1}
+      step="0.1" value={time} disabled={!duration} style={{ "--played": fraction * 100 + "%" } as CSSProperties}
+      onPointerDown={event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        drag.current = event.pointerId;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        onDrag(true);
+      }}
+      onChange={event => {
+        const value = event.currentTarget.valueAsNumber;
+        if (drag.current === null) seek(value);
+        else setPreview(value);
+      }}
+      onPointerUp={event => {
+        if (drag.current !== event.pointerId) return;
+        seek(event.currentTarget.valueAsNumber);
+        finish();
+      }}
+      onLostPointerCapture={event => { if (drag.current === event.pointerId) finish(); }}
+      onPointerCancel={finish} />
+    <span>{duration ? formatTime(duration) : "–:––"}</span>
+  </div>;
+}

@@ -104,6 +104,9 @@ const server = Bun.serve({
     if (request.method === "POST" && request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
       return problem(415, "请求格式须为 JSON。");
     }
+    if (pathname === "/api/capabilities" && request.method === "GET") {
+      return Response.json({ mediaCache: !publicUrl }, { headers: { "Cache-Control": "no-store" } });
+    }
     if (publicUrl && (pathname === "/api/cache" || pathname.startsWith("/api/cache/"))) {
       return problem(404, "公网实例未提供共享媒体缓存。");
     }

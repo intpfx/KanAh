@@ -1,5 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
 import type Hls from "hls.js";
+import { createCastControl, type CastState } from "./cast";
 import { httpUrl } from "./content";
 import { playbackPath, readLocal, savePreference, type MediaItem } from "./library";
 
@@ -9,13 +10,17 @@ export interface PlayerState {
   duration: number;
   mutedStart: boolean;
   error: string;
+  cast: CastState;
+  castMessage: string;
 }
 
 export const initialPlayerState: PlayerState = {
   phase: "loading", position: 0, duration: 0, mutedStart: false, error: "",
+  cast: "unavailable", castMessage: "",
 };
 
 export interface PlayerHandle {
+  cast: () => void;
   toggle: () => void;
   retry: () => void;
   seek: (seconds: number) => void;
@@ -76,6 +81,7 @@ export function Player(props: PlayerProps) {
   callbacks.current = props;
 
   useImperativeHandle(handle, () => ({
+    cast: () => control.current?.cast(),
     toggle: () => control.current?.toggle(),
     retry: () => control.current?.retry(),
     seek: seconds => control.current?.seek(seconds),
@@ -108,6 +114,9 @@ export function Player(props: PlayerProps) {
       state = { ...state, ...update };
       callbacks.current.onState(state);
     }
+
+    const cast = video && createCastControl(video, lifecycle.signal, send);
+    const originalRemoteDisabled = video?.disableRemotePlayback;
 
     function progress(saveImage = false) {
       if (!started || !Number.isFinite(media.duration) || media.duration <= 0) return;
@@ -202,7 +211,10 @@ export function Player(props: PlayerProps) {
       clearTimeout(timeout);
       controller?.abort();
       media.onerror = null;
+      cast?.setSource(null);
       hls?.destroy();
+      // hls.js may set disableRemotePlayback when it attaches ManagedMediaSource.
+      if (hls && video && originalRemoteDisabled === false) video.disableRemotePlayback = false;
       hls = undefined;
       media.pause();
       media.removeAttribute("src");
@@ -214,7 +226,7 @@ export function Player(props: PlayerProps) {
       reset();
       const target = item.streams[index];
       if (!target) {
-        send({ phase: "error", error: "暂时无法播放，请按确认键重试。" });
+        send({ phase: "error", error: "暂时无法播放，请重试或切换线路。" });
         return;
       }
       controller = new AbortController();
@@ -232,7 +244,7 @@ export function Player(props: PlayerProps) {
         else if (index + 1 < item.streams.length) void open(index + 1);
         else {
           reset();
-          send({ phase: "error", error: message || "暂时无法播放，请按确认键重试。" });
+          send({ phase: "error", error: message || "暂时无法播放，请重试或切换线路。" });
         }
       };
 
@@ -263,10 +275,11 @@ export function Player(props: PlayerProps) {
           fail(direct ? "客户端直连播放失败，请检查来源在当前网络是否可用。" : undefined);
         };
         media.onerror = () => { void reportMediaError(); };
-        timeout = setTimeout(() => fail("起播超时，按确认重试或切换来源。"), 18_000);
+        timeout = setTimeout(() => fail("起播超时，请重试或切换来源。"), 18_000);
         loaded = true;
         if (!isHls || media.canPlayType("application/vnd.apple.mpegurl")) {
           media.src = path;
+          cast?.setSource("native");
         } else {
           const { default: HlsClient } = await import("hls.js");
           if (!active()) return;
@@ -286,6 +299,7 @@ export function Player(props: PlayerProps) {
           });
           client.loadSource(path);
           client.attachMedia(media);
+          cast?.setSource("mse");
         }
       } catch (error) {
         if (active()) fail(error instanceof Error ? error.message : undefined);
@@ -303,6 +317,7 @@ export function Player(props: PlayerProps) {
 
     media.volume = Math.max(0, Math.min(1, originalVolume));
     control.current = {
+      cast: () => { void cast?.request(); },
       toggle() {
         if (state.phase === "error") {
           wantPlay = true;
@@ -352,6 +367,6 @@ export function Player(props: PlayerProps) {
   const place = (node: HTMLMediaElement | null) => { element.current = node; };
   return item.kind === "music"
     ? <audio ref={place} preload="auto" />
-    : <video ref={place} className="tv-video" playsInline aria-hidden="true" preload="auto"
+    : <video ref={place} className="tv-video" playsInline x-webkit-airplay="allow" aria-hidden="true" preload="auto"
         poster={item.kind === "vod" ? savedFrame(item.key) : undefined} />;
 }

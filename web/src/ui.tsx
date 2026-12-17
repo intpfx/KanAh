@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useId, useRef, type ReactNode } from "react";
+import { GlassPane, useDialogViewport } from "./glass";
 import { CircleAlert, LoaderCircle, X } from "lucide-react";
 
 export function Status({ busy, error, children }: { busy?: boolean; error?: boolean; children: ReactNode }) {
@@ -12,9 +13,10 @@ export function Status({ busy, error, children }: { busy?: boolean; error?: bool
 export function Dialog({ title, children, className = "", onClose }: {
   title: string; children: ReactNode; className?: string; onClose: () => void;
 }) {
+  useDialogViewport();
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     dialog.showModal();
@@ -24,7 +26,8 @@ export function Dialog({ title, children, className = "", onClose }: {
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
     <div className="dialog-body">
-      <header className="dialog-heading">
+      <header className="dialog-heading" data-glass-host="">
+        <GlassPane expanded />
         <h2 id={id}>{title}</h2>
         <button type="button" className="icon-button" title="关闭" aria-label="关闭" onClick={onClose}><X size={21} /></button>
       </header>

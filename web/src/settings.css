@@ -1,0 +1,118 @@
+.tv-settings-grid .settings-icon { margin-bottom: 10px; }
+.tv-settings-grid .settings-next { display: none; }
+.tv-settings-grid button { min-width: 0; }
+.tv-settings-grid button span {
+  max-width: 100%;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.source-dialog .settings-tabs {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 4px;
+  background: #12161e;
+  border-radius: 999px;
+  --glass-tint: #1c222c;
+}
+.source-dialog .settings-tabs button {
+  gap: 5px;
+  border: 0;
+  padding: 0;
+  border-radius: 999px;
+  background: transparent;
+}
+.source-dialog .settings-tabs button[aria-pressed="true"] { background: var(--ink); color: #11161f; }
+.source-dialog .file-button:focus-within { outline: 2px solid var(--tv-blue); outline-offset: 3px; }
+.source-dialog .advanced-form summary { cursor: pointer; }
+.source-dialog .source-form,
+.source-dialog .source-form label { grid-template-columns: minmax(0, 1fr); }
+
+.tv-app[data-compact="true"] .tv-settings {
+  overscroll-behavior: contain;
+  padding: calc(24px + env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+    calc(100px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  scroll-padding-bottom: calc(88px + env(safe-area-inset-bottom));
+}
+.tv-app[data-compact="true"] .tv-settings-body {
+  max-width: 580px;
+  margin-inline: auto;
+  padding: 0;
+}
+.tv-app[data-compact="true"] .tv-settings-brand { font-size: 14px; }
+.tv-app[data-compact="true"] .tv-settings h1 { font-size: 30px; margin: 4px 0 20px; }
+.tv-app[data-compact="true"] .tv-settings-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+.tv-app[data-compact="true"] .tv-settings-grid button {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 18px;
+  align-items: center;
+  gap: 5px 12px;
+  min-height: 80px;
+  padding: 14px 4px;
+  border: 0;
+  border-bottom: 1px solid #ffffff1a;
+  border-radius: 0;
+  color: var(--ink);
+  background: transparent;
+}
+.tv-app[data-compact="true"] .tv-settings-grid button:is(:focus-visible, :active) {
+  border-bottom-color: var(--tv-blue);
+  color: var(--tv-blue);
+}
+.tv-app[data-compact="true"] .tv-settings-grid strong { font-size: 17px; font-weight: 600; }
+.tv-app[data-compact="true"] .tv-settings-grid span { font-size: 14px; color: var(--secondary); margin: 0; }
+.tv-app[data-compact="true"] .settings-icon { grid-area: 1 / 1 / 3; color: var(--tv-blue); margin: 0; }
+.tv-app[data-compact="true"] .settings-next { display: block; grid-area: 1 / 3 / 3; color: var(--secondary); }
+
+.tv-app[data-compact="true"] .source-dialog {
+  scroll-padding-block: 72px 16px;
+  font-size: 15px;
+}
+.tv-app[data-compact="true"] .source-dialog .form-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.tv-app[data-compact="true"] .source-dialog .form-tabs button {
+  padding: 0;
+  border-radius: 12px;
+  font-size: 14px;
+}
+.tv-app[data-compact="true"] .source-dialog .form-columns { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.tv-app[data-compact="true"] .source-dialog .source-form { gap: 16px; }
+.tv-app[data-compact="true"] .source-form label { gap: 7px; }
+.tv-app[data-compact="true"] .source-form input:not([type="checkbox"]):not([type="file"]),
+.tv-app[data-compact="true"] .source-form textarea {
+  font-size: 16px;
+  min-height: 46px;
+  border-radius: 12px;
+  padding: 10px 12px;
+  line-height: 1.45;
+}
+.tv-app[data-compact="true"] .source-form .check-label { min-height: 44px; }
+.tv-app[data-compact="true"] .source-form input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  accent-color: var(--tv-blue);
+}
+.tv-app[data-compact="true"] .source-form .advanced-form { padding: 0 10px; border-radius: 12px; }
+.tv-app[data-compact="true"] .advanced-form[open] { padding-bottom: 10px; }
+.tv-app[data-compact="true"] .advanced-form summary { padding-block: 12px; min-height: 44px; }
+.tv-app[data-compact="true"] .form-actions > * {
+  flex: 1 0 auto;
+  min-height: 46px;
+  border-radius: 14px;
+}
+.tv-app[data-compact="true"] .source-form .button.primary { background: var(--tv-blue); color: #081527; }
+.tv-app[data-compact="true"] .source-dialog .settings-list { margin-top: 20px; }
+.tv-app[data-compact="true"] .source-dialog .settings-row { min-height: 66px; gap: 6px; }
+.tv-app[data-compact="true"] .source-dialog .settings-row .danger { color: #ffada6; }
+.tv-app[data-compact="true"] .source-dialog .settings-row .button.danger { background: #522022; }
+.tv-app[data-compact="true"] .source-dialog .status { overflow-wrap: anywhere; }

@@ -1,18 +1,22 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { Clapperboard, Download, FileUp, Music2, Plus, Trash2 } from "lucide-react";
 import {
   httpUrl, isHls, parseMovieSources,
   type Library, type MovieDetails, type MovieSource, type SourceHeaders, type Track,
 } from "./content";
 import { isXiguaSource, type SavedMedia } from "./library";
+import { GlassPane } from "./glass";
 import { Dialog, errorText, sizeLabel, Status } from "./ui";
 
 export type SourceTab = "vod" | "music" | "cache";
 type UpdateLibrary = (update: (library: Library) => Library) => void;
 const tabs = [["vod", "影视", Clapperboard], ["music", "音乐", Music2], ["cache", "缓存", Download]] as const;
+const modes = [["api", "MacCMS"], ["tvbox", "TVBox"], ["direct", "视频链接"]] as const;
+const literalInput = { autoCapitalize: "none", autoCorrect: "off", spellCheck: false } as const;
 const maxPlaylistBytes = 4 * 1024 * 1024;
 
-export function SourceDialog({ initialTab, library, saved, pending, onChange, onRemoveCache, onPlayCache, onClose }: {
+export function SourceDialog({ cacheEnabled, initialTab, library, saved, pending, onChange, onRemoveCache, onPlayCache, onClose }: {
+  cacheEnabled: boolean;
   initialTab: SourceTab;
   library: Library;
   saved: Record<string, SavedMedia>;
@@ -23,10 +27,11 @@ export function SourceDialog({ initialTab, library, saved, pending, onChange, on
   onClose: () => void;
 }) {
   const [tab, setTab] = useState(initialTab);
-  return <Dialog title="来源与缓存" onClose={onClose} className="source-dialog">
-    <div className="settings-tabs" aria-label="设置分类">
-      {tabs.map(([value, label, Icon]) => <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)}>
-        <Icon size={17} /> {label}
+  return <Dialog title={cacheEnabled ? "来源与缓存" : "来源设置"} onClose={onClose} className="source-dialog">
+    <div className="settings-tabs" data-glass-host="" role="group" aria-label="设置分类">
+      <GlassPane />
+      {tabs.filter(([value]) => cacheEnabled || value !== "cache").map(([value, label, Icon]) => <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)}>
+        <Icon size={17} aria-hidden="true" /> {label}
       </button>)}
     </div>
     <div className="settings-panel">
@@ -79,7 +84,7 @@ function headersFrom(value: string): SourceHeaders | undefined {
 }
 
 function VodSettings({ sources, movies, change }: { sources: MovieSource[]; movies: MovieDetails[]; change: UpdateLibrary }) {
-  const [mode, setMode] = useState<"api" | "tvbox" | "direct">("api");
+  const [mode, setMode] = useState<(typeof modes)[number][0]>("api");
   const [config, setConfig] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -131,24 +136,26 @@ function VodSettings({ sources, movies, change }: { sources: MovieSource[]; movi
   }
   return <>
     <h3>影视来源</h3>
-    <div className="form-tabs">
-      <button type="button" aria-pressed={mode === "api"} onClick={() => setMode("api")}>MacCMS</button>
-      <button type="button" aria-pressed={mode === "tvbox"} onClick={() => setMode("tvbox")}>TVBox JSON</button>
-      <button type="button" aria-pressed={mode === "direct"} onClick={() => setMode("direct")}>视频链接</button>
+    <div className="form-tabs" role="group" aria-label="添加方式">
+      {modes.map(([value, label]) => <button key={value} type="button" aria-pressed={mode === value} onClick={() => {
+        setMode(value);
+        setNotice("");
+        setError("");
+      }}>{label}</button>)}
     </div>
     <form key={mode} onSubmit={submit} className="source-form">
-      {mode === "tvbox" ? <label>TVBox 配置 <textarea value={config} rows={5} required
+      {mode === "tvbox" ? <label>TVBox JSON 配置 <textarea {...literalInput} value={config} rows={5} required
         placeholder={'{"sites":[{"name":"片库","type":1,"api":"https://example.com/api.php/provide/vod/"}]}'}
         onChange={event => setConfig(event.target.value)} /></label> : <>
         <label>{mode === "api" ? "来源名称" : "影片名称"} <input required name="name" maxLength={120} /></label>
         {mode === "api" ? <>
-          <label>MacCMS JSON 采集地址 <input required name="api" type="url" placeholder="https://example.com/api.php/provide/vod/" /></label>
+          <label>MacCMS JSON 采集地址 <input {...literalInput} required name="api" type="url" placeholder="https://example.com/api.php/provide/vod/" /></label>
           <details className="advanced-form"><summary>请求头与扩展参数</summary>
-            <label>请求头 JSON <textarea name="headers" rows={2} maxLength={16384} placeholder="{}" autoComplete="off" /></label>
-            <label>扩展参数 <input name="ext" maxLength={8192} autoComplete="off" /></label>
+            <label>请求头 JSON <textarea {...literalInput} name="headers" rows={2} maxLength={16384} placeholder="{}" autoComplete="off" /></label>
+            <label>扩展参数 <input {...literalInput} name="ext" maxLength={8192} autoComplete="off" /></label>
           </details>
         </> : <>
-          <label>视频链接 <textarea name="urls" required rows={4}
+          <label>视频链接（每行一集） <textarea {...literalInput} name="urls" required rows={4}
             placeholder={"https://example.com/video.mp4\n第 2 集 | https://example.com/episode2.m3u8"} /></label>
           <label className="check-label"><input type="checkbox" name="hls" /> 以 HLS 播放无扩展名的链接</label>
         </>}
@@ -163,7 +170,8 @@ function VodSettings({ sources, movies, change }: { sources: MovieSource[]; movi
     {error && <Status error>{error}</Status>}
     {notice && <Status>{notice}</Status>}
     {(sources.length > 0 || movies.length > 0) && <div className="settings-list">
-      {[...sources.map(entry => ({ id: entry.id, name: entry.name, builtin: isXiguaSource(entry), description: "MacCMS / TVBox" })),
+      {[...sources.map(entry => ({ id: entry.id, name: entry.name, builtin: isXiguaSource(entry),
+        description: [isXiguaSource(entry) && "内置", entry.searchable === false ? "不可搜索" : "可搜索"].filter(Boolean).join(" · ") })),
         ...movies.map(entry => ({ id: entry.id, name: entry.title, description: "视频链接", builtin: false }))].map(entry =>
         <div className="settings-row" key={entry.id}>
           <Clapperboard size={19} /><span className="row-text"><strong>{entry.name}</strong><span>{entry.description}</span></span>
@@ -205,8 +213,8 @@ function MusicSettings({ tracks, change }: { tracks: Track[]; change: UpdateLibr
         <label>歌名 <input name="title" required maxLength={120} /></label>
         <label>歌手 <input name="artist" maxLength={120} /></label>
       </div>
-      <label>音频链接 <input name="url" type="url" required placeholder="https://example.com/song.mp3" /></label>
-      <label>封面链接（可选） <input name="cover" type="url" /></label>
+      <label>音频链接 <input {...literalInput} name="url" type="url" required placeholder="https://example.com/song.mp3" /></label>
+      <label>封面链接（可选） <input {...literalInput} name="cover" type="url" /></label>
       <label>LRC 歌词（可选） <textarea name="lyric" rows={3} maxLength={65536} placeholder="[00:00.00] 第一行" /></label>
       <div className="form-actions"><button type="submit" className="button primary"><Plus size={17} /> 保存歌曲</button></div>
     </form>

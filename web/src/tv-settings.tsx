@@ -1,30 +1,34 @@
 import { useEffect, useRef } from "react";
+import { ChevronRight, Clapperboard, Download, Music2 } from "lucide-react";
 import type { Library } from "./content";
 import { defaultMovieSource } from "./library";
 import type { SourceTab } from "./settings";
+import "./settings.css";
 
-export function TvSettings({ library, blocked, onSettings }: {
-  library: Library; blocked: boolean; onSettings: (tab: SourceTab) => void;
+export function TvSettings({ library, blocked, cacheEnabled, onSettings }: {
+  library: Library; cacheEnabled: boolean; blocked: boolean; onSettings: (tab: SourceTab) => void;
 }) {
   const grid = useRef<HTMLDivElement>(null);
+  const focused = useRef<HTMLButtonElement | null>(null);
   const source = defaultMovieSource(library);
   useEffect(() => {
-    if (!blocked) grid.current?.querySelector("button")?.focus({ preventScroll: true });
+    if (blocked || grid.current?.closest('[data-compact="true"]')) return;
+    (focused.current ?? grid.current?.querySelector("button"))?.focus({ preventScroll: true });
   }, [blocked]);
-  const rows: { id: string; title: string; subtitle: string; tab: SourceTab }[] = [
-    ...library.sources.map(entry => ({
-      id: entry.id, title: entry.name, subtitle: entry.id === source.id ? "内置 · 可搜索" : entry.searchable === false ? "此来源不可原生浏览" : "可搜索",
-      tab: "vod" as const,
-    })),
-    { id: "vod-add", title: "添加自定义来源", subtitle: "填写名称与 MacCMS JSON 采集地址", tab: "vod" },
-    { id: "music-add", title: "歌曲链接", subtitle: "添加音频或 LRC 歌词", tab: "music" },
-    { id: "cache", title: "缓存管理", subtitle: "查看已保存的剧集和歌曲", tab: "cache" },
-  ];
+  const films = [
+    library.sources.length > 1 ? source.name + " 等 " + library.sources.length + " 个来源" : source.name,
+    library.movies.length ? library.movies.length + " 个视频链接" : "",
+  ].filter(Boolean).join(" · ");
+  const rows = [
+    { tab: "vod", icon: Clapperboard, title: "影视来源", subtitle: films },
+    { tab: "music", icon: Music2, title: "歌曲链接", subtitle: library.tracks.length
+      ? "已添加 " + library.tracks.length + " 首歌曲" : "添加音频链接与 LRC 歌词" },
+    { tab: "cache", icon: Download, title: "缓存管理", subtitle: "查看已保存的剧集和歌曲" },
+  ] as const;
   return <main className="tv-scene tv-settings" aria-label="设置">
     <div className="tv-settings-body">
       <p className="tv-settings-brand">看啊</p>
-      <h1>影视来源</h1>
-      <p className="tv-settings-caption">来源用于流媒体搜索与播放。</p>
+      <h1>设置</h1>
       <div className="tv-settings-grid" ref={grid} onKeyDown={event => {
         const buttons = Array.from(grid.current?.querySelectorAll<HTMLButtonElement>("button") ?? []);
         const current = buttons.indexOf(event.target as HTMLButtonElement);
@@ -35,8 +39,11 @@ export function TvSettings({ library, blocked, onSettings }: {
         const target = buttons[current + delta];
         if (target) { event.preventDefault(); target.focus(); }
       }}>
-        {rows.map(row => <button type="button" key={row.id} onClick={() => onSettings(row.tab)}>
+        {rows.filter(row => cacheEnabled || row.tab !== "cache").map(({ icon: Icon, ...row }) => <button type="button" key={row.tab}
+          onFocus={event => { focused.current = event.currentTarget; }} onClick={() => onSettings(row.tab)}>
+          <Icon aria-hidden="true" className="settings-icon" size={23} />
           <strong>{row.title}</strong><span>{row.subtitle}</span>
+          <ChevronRight aria-hidden="true" className="settings-next" size={18} />
         </button>)}
       </div>
     </div>
