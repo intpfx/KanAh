@@ -193,3 +193,15 @@ export function withSavedPlayback(item: MediaItem, saved?: SavedMedia): MediaIte
   if (!saved?.path) return item;
   return { ...item, streams: [{ url: saved.path, hls: saved.hls }] };
 }
+
+// Pin a single completed video. Never keep a network fallback, including when
+// the download finished while the original stream was already playing.
+export function mirrorPlayback(item: MediaItem, saved?: SavedMedia) {
+  if (item.kind !== "vod" || !saved?.path || saved.item.key !== item.key ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(saved.id)) return;
+  const base = (saved.browser ? cachePrefix : "/api/cache/") + saved.id + "/";
+  if (!saved.path.startsWith(base)) return;
+  const file = saved.path.slice(base.length);
+  if (saved.hls ? file !== "index.m3u8" : !/^media\.[a-z0-9]{1,6}$/.test(file)) return;
+  return withSavedPlayback(item, saved);
+}

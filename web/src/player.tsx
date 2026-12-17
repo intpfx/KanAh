@@ -1,6 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
 import type Hls from "hls.js";
-import { createCastControl, type CastState } from "./cast";
+import { castAction, createCastControl, type CastState, type RelayState } from "./cast";
 import { connectCachedVideo } from "./cache-cast";
 import { httpUrl } from "./content";
 import { playbackPath, readLocal, savePreference, type MediaItem, type SavedMedia } from "./library";
@@ -12,17 +12,17 @@ export interface PlayerState {
   mutedStart: boolean;
   error: string;
   cast: CastState;
-  castReady: boolean;
+  relay: RelayState;
   castMessage: string;
 }
 
 export const initialPlayerState: PlayerState = {
   phase: "loading", position: 0, duration: 0, mutedStart: false, error: "",
-  cast: "unavailable", castReady: false, castMessage: "",
+  cast: "unavailable", relay: "off", castMessage: "",
 };
 
 export interface PlayerHandle {
-  cast: () => void;
+  cast: (mode?: "public") => void;
   cancelCast: () => void;
   toggle: () => void;
   retry: () => void;
@@ -67,6 +67,8 @@ function storeFrame(key: string, video: HTMLVideoElement) {
 
 interface PlayerProps {
   cachedVideo?: SavedMedia;
+  mirror?: boolean;
+  onCastOptions?: (entry: SavedMedia) => void;
   item: MediaItem;
   startAt?: number;
   autoPlay?: boolean;
@@ -86,7 +88,7 @@ export function Player(props: PlayerProps) {
   callbacks.current = props;
 
   useImperativeHandle(handle, () => ({
-    cast: () => control.current?.cast(),
+    cast: mode => control.current?.cast(mode),
     cancelCast: () => control.current?.cancelCast(),
     toggle: () => control.current?.toggle(),
     retry: () => control.current?.retry(),
@@ -133,7 +135,7 @@ export function Player(props: PlayerProps) {
         boundCache = undefined;
         castPath = "";
         reset();
-        send({ castReady: false, phase: "error", error: "缓存已移除，投屏已停止。" });
+        send({ relay: "off", phase: "error", error: "缓存已移除，投屏已停止。" });
       }
     };
     const cast = video && createCastControl(video, lifecycle.signal, update => {
@@ -205,7 +207,7 @@ export function Player(props: PlayerProps) {
       send({ phase: media.paused ? "ready" : "playing", error: "" });
       if (first && wantPlay) void play(true);
       if (first && castPath) {
-        send({ castReady: true });
+        send({ relay: "ready" });
         choiceDeadline = setTimeout(() => {
           if (bridge && state.cast !== "connected") restoreCache("未选择电视，已返回本机缓存。");
         }, 60_000);
@@ -230,7 +232,7 @@ export function Player(props: PlayerProps) {
       finished = true;
       progress(true);
       if (bridge) restoreCache();
-      callbacks.current.onEnded?.();
+      if (!callbacks.current.mirror) callbacks.current.onEnded?.();
     }
 
     function waiting() {
@@ -248,7 +250,7 @@ export function Player(props: PlayerProps) {
       cast?.setSource(null);
       hls?.destroy();
       // hls.js may set disableRemotePlayback when it attaches ManagedMediaSource.
-      if (hls && video && originalRemoteDisabled === false) video.disableRemotePlayback = false;
+      if (hls && video && originalRemoteDisabled === false && !callbacks.current.mirror) video.disableRemotePlayback = false;
       hls = undefined;
       media.pause();
       media.removeAttribute("src");
@@ -261,7 +263,7 @@ export function Player(props: PlayerProps) {
       bridge = undefined;
       const resetPath = castPath;
       castPath = "";
-      send({ castReady: false });
+      send({ relay: "off" });
       if (resetPath && !lifecycle.signal.aborted && boundCache?.path) {
         resumeAt = media.currentTime || resumeAt;
         wantPlay = !media.paused && !media.ended;
@@ -270,15 +272,22 @@ export function Player(props: PlayerProps) {
       if (message) cast?.feedback(message);
     }
 
-    async function requestCast() {
-      if (!cast || !video) return;
+    async function requestCast(mode?: "public") {
+      if (!cast || !video || callbacks.current.mirror) return;
       const cached = callbacks.current.cachedVideo;
-      if (state.cast === "connected" || state.cast === "connecting" || !cached?.browser || !cached.path || state.castReady) {
+      const action = castAction(state.cast, state.relay, !!cached?.path, mode === "public");
+      if (action === "cancel") return restoreCache();
+      if (action === "options" && cached) return callbacks.current.onCastOptions?.(cached);
+      if (action === "picker") {
         const session = bridge;
         const accepted = await cast.request();
         if (accepted === false && session && session === bridge && state.cast !== "connected") {
           restoreCache(state.castMessage);
         }
+        return;
+      }
+      if (action !== "relay" || !cached?.browser || !cached.path) {
+        cast.feedback("缓存已变更，请重新选择。");
         return;
       }
       if (bridge) return;
@@ -293,7 +302,8 @@ export function Player(props: PlayerProps) {
       const current = bridge = new AbortController();
       const signal = AbortSignal.any([current.signal, lifecycle.signal]);
       try {
-        cast.feedback("正在准备缓存投屏…");
+        send({ relay: "preparing" });
+        cast.feedback("正在准备公网中转…");
         const path = await connectCachedVideo(cached, signal, () => {
           if (!signal.aborted) restoreCache("缓存投屏已断开，请保持页面打开并重试。");
         });
@@ -328,6 +338,11 @@ export function Player(props: PlayerProps) {
         if (castPath) return restoreCache("缓存投屏加载失败，已返回本机播放。");
         if (Number.isFinite(media.currentTime) && media.currentTime > 0) resumeAt = media.currentTime;
         if (!media.paused) wantPlay = true;
+        if (callbacks.current.mirror) {
+          reset();
+          send({ phase: "error", error: "本机缓存无法播放，请退出镜像模式后检查缓存。" });
+          return;
+        }
         const fallback = video && !isHls && !/\.(?:mp4|m4v|webm|mov|ogv)(?:$|[?#])/i.test(target.url);
         if (fallback) void open(index, true);
         else if (index + 1 < item.streams.length) void open(index + 1);
@@ -407,7 +422,7 @@ export function Player(props: PlayerProps) {
 
     media.volume = Math.max(0, Math.min(1, originalVolume));
     control.current = {
-      cast: () => { void requestCast(); },
+      cast: mode => { void requestCast(mode); },
       cancelCast: () => { if (bridge && state.cast !== "connected") restoreCache(); },
       toggle() {
         if (state.phase === "error") {
@@ -457,6 +472,9 @@ export function Player(props: PlayerProps) {
       document.removeEventListener("visibilitychange", onHide);
       window.removeEventListener("pagehide", onPageHide);
       reset();
+      // Do not carry a previous source's muted autoplay fallback into a
+      // user-initiated cache playback on the same video element.
+      if (attemptedMuted && video) video.muted = false;
     };
   }, [item, autoPlay]);
 
@@ -465,6 +483,7 @@ export function Player(props: PlayerProps) {
   const place = (node: HTMLMediaElement | null) => { element.current = node; };
   return item.kind === "music"
     ? <audio ref={place} preload="auto" />
-    : <video ref={place} className="tv-video" playsInline x-webkit-airplay="allow" aria-hidden="true" preload="auto"
+    : <video ref={place} className="tv-video" playsInline disableRemotePlayback={props.mirror}
+        x-webkit-airplay={props.mirror ? "deny" : "allow"} aria-hidden="true" preload="auto"
         poster={item.kind === "vod" ? savedFrame(item.key) : undefined} />;
 }

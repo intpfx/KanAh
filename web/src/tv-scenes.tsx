@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
-import { LoaderCircle, Maximize, Minimize } from "lucide-react";
-import { useMediaQuery } from "./glass";
+import { LoaderCircle, Maximize, Minimize, X } from "lucide-react";
+import { GlassButton, useMediaQuery } from "./glass";
 import { EpisodeGrid, MediaActions, SceneTools, Timeline, Transport } from "./playback-controls";
 import { type MediaItem, type PlaybackKind, type SavedMedia } from "./library";
 import { activeLyricIndex, formatTime, type LyricLine } from "./content";
@@ -8,6 +8,8 @@ import { ChromeRows, ChromeTitle, frameTheme, type ChromeRow } from "./tv-chrome
 import { initialPlayerState, Player, type PlayerHandle, type PlayerState } from "./player";
 
 export interface SceneHandle {
+  position: () => number;
+  startRelay: () => void;
   move: (direction: "up" | "down" | "left" | "right") => void;
   confirm: () => void;
   toggle: () => void;
@@ -30,6 +32,8 @@ interface TvSceneProps {
   year?: string;
   cache?: ChromeRow["cache"];
   cachedVideo?: SavedMedia;
+  onCastOptions?: (entry: SavedMedia) => void;
+  onExitMirror?: () => void;
   openCache?: () => void;
   title?: string;
   subtitle?: string;
@@ -53,15 +57,16 @@ interface TvSceneProps {
 }
 
 export function TvScene({
-  kind, compact, onLines, onEpisodes, onFullscreen, lineName, cache, cachedVideo, openCache,
+  kind, compact, onLines, onEpisodes, onFullscreen, lineName, cache, cachedVideo, openCache, onCastOptions, onExitMirror,
   title, subtitle, description, year, item, cover, lyrics = [], rows = [], selected = 0,
   startAt, autoPlay, status, error, menuOpen, handle, onMenu, onSelect,
   onLong, onRetry, onPosition, onEnded,
 }: TvSceneProps) {
   const video = kind === "vod";
+  const mirror = !!onExitMirror;
   const landscape = useMediaQuery("(orientation: landscape)");
   const [fullscreen, setFullscreen] = useState(() => !!document.fullscreenElement);
-  const immersive = compact && video && (landscape || fullscreen);
+  const immersive = compact && video && (landscape || fullscreen || mirror);
   const [dragging, setDragging] = useState(false);
   const [play, setPlay] = useState<PlayerState>(initialPlayerState);
   const [theme, setTheme] = useState<string>();
@@ -76,11 +81,12 @@ export function TvScene({
   const visibleLyric = hotLyric ?? activeLyric;
   const failure = error || play.error;
   const displayStatus = failure || status || (play.phase === "buffering" ? "正在缓冲…" : "");
-  const hideWhilePlaying = video && shown && play.phase === "playing" && !menuOpen && !dragging && !play.mutedStart && !play.castReady && !play.castMessage;
+  const hideWhilePlaying = video && shown && play.phase === "playing" && !menuOpen && !dragging && !play.mutedStart && play.relay === "off" && !play.castMessage;
   const controlsVisible = shown || !video || play.phase !== "playing";
   const isLoading = !!status || (!!item && play.phase === "loading" && !failure);
   const detail = video ? [year, item?.subtitle].filter(Boolean).join(" · ") : subtitle;
   const musicReady = kind === "music" && !!item && play.phase === "ready" && !displayStatus;
+  useMirrorWakeLock(mirror && (play.phase === "playing" || play.phase === "buffering"));
 
   useEffect(() => {
     const update = () => setFullscreen(!!document.fullscreenElement);
@@ -95,6 +101,7 @@ export function TvScene({
     setPlay({ ...initialPlayerState, position: startAt || 0 });
     setShown(true);
   }, [item?.key, selected]);
+  useLayoutEffect(() => { setShown(true); }, [mirror]);
   useEffect(() => { setDragging(false); }, [compact]);
   useEffect(() => {
     if (play.phase === "ready" || play.phase === "error") setShown(true);
@@ -116,6 +123,7 @@ export function TvScene({
 
   function toggle() {
     if (!item) {
+      if (mirror) return;
       if (onRetry && failure) onRetry();
       else onMenu();
       return;
@@ -159,15 +167,19 @@ export function TvScene({
   }
 
   useImperativeHandle(handle, () => ({
+    position: () => play.duration && play.position >= play.duration ? 0 : play.position,
+    startRelay: () => player.current?.cast("public"),
     move,
     confirm: () => {
-      if (kind === "music" && hotLyric !== undefined) selectLyric(hotLyric);
+      if (mirror) toggle();
+      else if (kind === "music" && hotLyric !== undefined) selectLyric(hotLyric);
       else if (kind !== "music" && shown && rows.length && (!failure || focused !== selected)) pick(focused);
       else toggle();
     },
     toggle,
     back: () => {
-      if (kind === "music") setHotLyric(undefined);
+      if (onExitMirror) onExitMirror();
+      else if (kind === "music") setHotLyric(undefined);
       else if (shown) setShown(false);
       else onMenu();
     },
@@ -184,29 +196,32 @@ export function TvScene({
   const transport = item && !failure && !isLoading && <Transport play={play} toggle={toggle}
     step={delta => { interact(); player.current?.step(delta); }} />;
   const currentCache = video ? (cachedVideo?.path ? "saved" : rows[selected]?.cache) : cache;
-  const cacheAction = onLong ? () => onLong(selected) : openCache;
+  const cacheAction = item && onLong ? () => onLong(selected) : openCache;
   const actions = <MediaActions lineName={lineName} onLines={onLines}
     onEpisodes={immersive && rows.length ? onEpisodes : undefined}
     cache={currentCache} onCache={cacheAction} manage={!item} />;
 
   return <main className={"tv-scene tv-" + kind} aria-label={video ? "流媒体" : "音乐"}
-    data-immersive={immersive} data-visible={controlsVisible}
+    data-immersive={immersive} data-visible={controlsVisible} data-mirror={mirror}
     onPointerMove={event => { if (video && event.pointerType === "mouse" && play.phase === "playing") interact(); }}
     onFocus={event => { if (event.target.matches(":focus-visible")) interact(); }}>
     {!video && cover && <img className="tv-cover" src={cover} alt="" referrerPolicy="no-referrer"
       onLoad={event => setTheme(frameTheme(event.currentTarget))} />}
     {!video && <div className="tv-music-veil" />}
     {/* Rebuild only the glass surfaces when the toolbar changes layout, never the player. */}
-    <SceneTools key={immersive ? "immersive" : compact ? "touch" : "wide"} video={video} play={play} onMenu={onMenu} fullscreen={fullscreen}
+    {onExitMirror ? <header className="scene-tools mirror-tools" inert={!controlsVisible}>
+      <GlassButton className="glass-action" pull={false} onClick={onExitMirror}><X /><span>退出镜像模式</span></GlassButton>
+    </header> : <SceneTools key={immersive ? "immersive" : compact ? "touch" : "wide"} video={video} play={play} onMenu={onMenu} fullscreen={fullscreen}
       cache={currentCache} manage={!item} onCache={!compact ? cacheAction : undefined}
       onLines={!compact ? onLines : undefined} onFullscreen={!compact && item ? onFullscreen : undefined}
       onCancelCast={() => player.current?.cancelCast()}
-      onCast={video && item ? () => { interact(); player.current?.cast(); } : undefined} />
+      onCast={video && item ? () => { interact(); player.current?.cast(); } : undefined} />}
     <div className="media-stage">
-      {item && <Player key={item.key} item={item} cachedVideo={cachedVideo} handle={player} startAt={startAt} autoPlay={autoPlay}
+      {item && <Player key={item.key} item={item} cachedVideo={cachedVideo} mirror={mirror} onCastOptions={onCastOptions}
+        handle={player} startAt={startAt} autoPlay={autoPlay}
         onState={setPlay} onPosition={onPosition} onEnded={onEnded}
         onVideoFrame={video && !compact ? node => setTheme(frameTheme(node)) : undefined} />}
-      {(!compact || video) && <button data-stage="true" className="tv-stage-control" type="button"
+      {(!compact || video) && (!mirror || item) && <button data-stage="true" className="tv-stage-control" type="button"
         aria-label={failure ? "重试播放" : compact && play.phase !== "ready" ? "显示或隐藏播放控制"
           : musicReady ? "播放音乐" : "播放或暂停"}
         onClick={() => {
@@ -219,11 +234,11 @@ export function TvScene({
       {video && shown && <div className="tv-vod-veil" />}
       {compact && video && controlsVisible && <>
         {transport}
-        {item && !failure && <button type="button" className="expand-video" onClick={onFullscreen}
+        {item && !failure && !mirror && <button type="button" className="expand-video" onClick={onFullscreen}
           aria-label={fullscreen ? "退出全屏" : "全屏"}>{fullscreen ? <Minimize /> : <Maximize />}</button>}
       </>}
       {compact && failure && <div className="playback-failure" role="status">
-        <span>{failure}</span><button type="button" onClick={toggle}>重试</button>
+        <span>{failure}</span>{(!mirror || item) && <button type="button" onClick={toggle}>重试</button>}
       </div>}
       {!(compact && failure) && (displayStatus || isLoading || (play.mutedStart && shown)) && <p className="tv-status" role="status">
         {isLoading && <LoaderCircle className="spinner" size={20} />}
@@ -247,13 +262,13 @@ export function TvScene({
     </div>}
     {compact ? <div className="touch-details" inert={immersive && !controlsVisible}>
       {video && timeline}
-      <div className="touch-meta">
+      {!mirror && <div className="touch-meta">
         {title && <div className="now-playing">
           <h1>{title}</h1>
           {detail && <p>{detail}</p>}
         </div>}
         {actions}
-      </div>
+      </div>}
       {!video && <>{timeline}{transport}</>}
       {video && !immersive && <div key={item?.movie?.id} className="touch-scroll">
         {rows.length > 1 && <section className="touch-selection">
@@ -265,15 +280,40 @@ export function TvScene({
         </section>}
       </div>}
     </div> : <>
-      {video && shown && !!rows.length &&
+      {video && !mirror && shown && !!rows.length &&
         <ChromeRows rows={rows} focus={focused} selected={selected} theme={theme || "#d2d7dc"}
           blocked={menuOpen} onFocus={index => { setFocused(index); interact(); }} onSelect={pick} onLong={onLong} />}
-      {(!video || shown) && title && <ChromeTitle title={title} subtitle={!video ? subtitle : undefined}
+      {!mirror && (!video || shown) && title && <ChromeTitle title={title} subtitle={!video ? subtitle : undefined}
         position={play.position || startAt} duration={play.duration} theme={theme} />}
       {video && shown && <div className="desktop-timeline">{timeline}</div>}
     </>}
     {play.castMessage && <p className="cast-message" role="status">{play.castMessage}</p>}
   </main>;
+}
+
+// Opening Control Center can suspend a wake lock. Reacquire only while the
+// cache is actually playing in the foreground, and tolerate power-saving mode.
+function useMirrorWakeLock(active: boolean) {
+  useEffect(() => {
+    if (!active || !navigator.wakeLock) return;
+    let lock: WakeLockSentinel | undefined;
+    let generation = 0;
+    function update() {
+      const current = ++generation;
+      if (document.visibilityState !== "visible" || (lock && !lock.released)) return;
+      void navigator.wakeLock.request("screen").then(next => {
+        if (current === generation) lock = next;
+        else void next.release().catch(() => {});
+      }).catch(() => {});
+    }
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      generation++;
+      document.removeEventListener("visibilitychange", update);
+      void lock?.release().catch(() => {});
+    };
+  }, [active]);
 }
 
 function TouchLyrics({ lines, current, onPick }: {

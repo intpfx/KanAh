@@ -1,13 +1,34 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
-  Cast, Check, CheckCheck, Download, Layers, ListVideo, LoaderCircle, Maximize,
-  Minimize, Pause, Play, RotateCcw, RotateCw, Search, Volume2, X,
+  Cast, Check, CheckCheck, ChevronRight, Download, Globe, Layers, ListVideo, LoaderCircle, Maximize,
+  Minimize, Pause, Play, RectangleHorizontal, RotateCcw, RotateCw, Search, Volume2, X,
 } from "lucide-react";
 import { formatTime } from "./content";
 import { GlassButton, GlassPane } from "./glass";
 import { sliderValue } from "./playback-ui";
 import type { PlayerState } from "./player";
 import type { ChromeRow } from "./tv-chrome";
+import { Dialog } from "./ui";
+
+export function CacheCastDialog({ onMirror, onRelay, onClose }: {
+  onMirror: () => void; onRelay?: () => void; onClose: () => void;
+}) {
+  return <Dialog title="投屏缓存" className="cache-cast-dialog" onClose={onClose}>
+    <div className="mirror-heading">
+      <span className="mirror-icon" aria-hidden="true"><RectangleHorizontal /><RectangleHorizontal /></span>
+      <h3>屏幕镜像</h3><span>本机缓存</span>
+    </div>
+    <p>进入后，打开控制中心的「屏幕镜像」，选择同一 Wi-Fi 下的电视。视频无需公网中转。</p>
+    <p className="muted">请保持亮屏。电视会显示整个屏幕，包括通知。</p>
+    <button type="button" className="button primary mirror-start" onClick={onMirror}>
+      <Play size={18} fill="currentColor" />进入镜像模式
+    </button>
+    {onRelay && <button type="button" className="relay-start" onClick={onRelay}>
+      <Globe size={20} /><span>使用公网中转<small>通过网络传送缓存，需保持页面打开</small></span>
+      <ChevronRight size={18} />
+    </button>}
+  </Dialog>;
+}
 
 function cacheLabel(cache: ChromeRow["cache"], manage: boolean) {
   if (manage) return "缓存管理";
@@ -21,7 +42,9 @@ export function SceneTools({ video, play, onMenu, cache, manage, onCache, onCast
 }) {
   const connected = play.cast === "connected";
   const casting = play.cast === "connecting";
-  const text = connected ? "投屏中" : casting ? "连接中" : play.castReady ? "选择电视" : cache === "saved" ? "投屏缓存" : "投屏";
+  const preparing = play.relay === "preparing";
+  const text = connected ? "投屏中" : casting ? "连接中" : preparing ? "取消中转"
+    : play.relay === "ready" ? "选择电视" : cache === "saved" ? "投屏缓存" : "投屏";
   return <header className="scene-tools">
     <button type="button" className="search-launch" data-glass-host="" aria-haspopup="dialog"
       title="打开菜单 · M" onClick={onMenu}>
@@ -34,10 +57,10 @@ export function SceneTools({ video, play, onMenu, cache, manage, onCache, onCast
     {onLines && <GlassButton className="glass-action desktop-tool" pull={false} onClick={onLines}
       aria-label="播放线路与来源" title="播放线路与来源 · L"><Layers /></GlassButton>}
     {onCast && <GlassButton className="glass-action cast-action" pull={false} onClick={onCast}
-      aria-pressed={connected} aria-busy={casting} title={connected ? "切换或断开投屏" : "投屏到电视"}>
-      {casting ? <LoaderCircle className="spinner" /> : <Cast />}<span>{text}</span>
+      aria-pressed={connected} aria-busy={casting} title={connected ? "切换或断开投屏" : text}>
+      {casting || preparing ? <LoaderCircle className="spinner" /> : <Cast />}<span>{text}</span>
     </GlassButton>}
-    {play.castReady && !connected && <GlassButton className="glass-action desktop-tool" pull={false}
+    {play.relay === "ready" && !connected && <GlassButton className="glass-action desktop-tool" pull={false}
       aria-label="取消缓存投屏" title="取消缓存投屏" onClick={onCancelCast}><X /></GlassButton>}
     {onFullscreen && <GlassButton className="glass-action desktop-tool" pull={false}
       aria-label={fullscreen ? "退出全屏" : "全屏"} onClick={onFullscreen}>

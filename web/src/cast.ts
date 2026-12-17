@@ -1,4 +1,15 @@
 export type CastState = "unavailable" | "available" | "connecting" | "connected";
+export type RelayState = "off" | "preparing" | "ready";
+
+// Only the relay action in the cache dialog may start a public transfer.
+// An expired choice must never turn into a request for the original source.
+export function castAction(state: CastState, relay: RelayState, cached: boolean, publicRelay = false) {
+  if (state === "connected" || state === "connecting" || relay === "ready") return "picker";
+  if (relay === "preparing") return "cancel";
+  if (publicRelay) return cached ? "relay" : "expired";
+  return cached ? "options" : "picker";
+}
+
 type VideoSource = "native" | "mse" | null;
 type AirPlayVideo = HTMLVideoElement & {
   webkitShowPlaybackTargetPicker?: () => void;

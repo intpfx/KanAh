@@ -233,3 +233,39 @@
   border-radius: 18px;
   font-weight: 600;
 }
+
+.dialog.cache-cast-dialog { max-width: 440px; }
+.mirror-heading, .relay-start { display: flex; align-items: center; gap: 12px; }
+.mirror-heading { margin: 24px 0 12px; }
+.mirror-heading h3 { margin: 0; font-size: 20px; }
+.mirror-heading > span:last-child { color: var(--tv-blue); font-size: 14px; margin-left: auto; }
+.mirror-icon { position: relative; width: 31px; height: 28px; color: var(--tv-blue); }
+.mirror-icon svg { position: absolute; top: -2px; }
+.mirror-icon svg + svg { top: 5px; left: 8px; fill: #141820; }
+.cache-cast-dialog p { line-height: 1.55; font-size: 15px; }
+.cache-cast-dialog .muted { margin-top: 6px; font-size: 14px; }
+.cache-cast-dialog .mirror-start {
+  width: 100%;
+  min-height: 50px;
+  border-radius: 25px;
+  font-size: 16px;
+  margin-top: 20px;
+  color: #071526;
+  background: var(--tv-blue);
+  font-weight: 600;
+}
+.relay-start {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  font-size: 15px;
+  margin-top: 18px;
+  padding: 16px 2px 2px;
+  border: 0;
+  border-top: 1px solid #ffffff24;
+}
+.relay-start small { display: block; color: var(--secondary); font-size: 13px; margin-top: 4px; }
+.relay-start svg:last-child { margin-left: auto; color: var(--secondary); }
+.mirror-start:active, .relay-start:active { opacity: .75; }
+.mirror-tools { justify-content: flex-end; }
+.tv-scene[data-mirror=true][data-visible=false] .mirror-tools { visibility: hidden; }

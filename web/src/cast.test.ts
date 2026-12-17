@@ -1,7 +1,49 @@
 import { expect, test } from "bun:test";
-import { castError, castStatus, createCastControl, type CastState } from "./cast";
+import { castAction, castError, castStatus, createCastControl, type CastState } from "./cast";
+import { mirrorPlayback, type MediaItem, type SavedMedia } from "./library";
 
 const native = { source: "native", url: "https://media.example.test/clip.mp4", picker: true } as const;
+
+test("a cache click only offers choices, even without an external playback API", () => {
+  for (const state of ["unavailable", "available"] as const) {
+    expect(castAction(state, "off", true)).toBe("options");
+    expect(castAction(state, "off", false)).toBe("picker");
+    expect(castAction(state, "off", true, true)).toBe("relay");
+    expect(castAction(state, "off", false, true)).toBe("expired");
+    expect(castAction(state, "preparing", true)).toBe("cancel");
+    expect(castAction(state, "ready", true)).toBe("picker");
+  }
+  for (const state of ["connected", "connecting"] as const) {
+    expect(castAction(state, "off", true)).toBe("picker");
+  }
+});
+
+const item: MediaItem = {
+  key: "episode", kind: "vod", title: "样片", subtitle: "第一集",
+  streams: [{ url: native.url }, { url: "https://media.example.test/other.m3u8", hls: true }],
+};
+const id = crypto.randomUUID();
+const path = "/__kanah_cache/" + id + "/";
+const saved = { id, item, browser: true, path: path + "media.mp4", hls: false } satisfies SavedMedia;
+
+test("mirror mode pins the completed cache even if the episode is still streaming", () => {
+  for (const entry of [saved, { ...saved, path: path + "index.m3u8", hls: true },
+    { ...saved, browser: false, path: "/api/cache/" + id + "/media.mp4" }]) {
+    const playback = mirrorPlayback(item, entry);
+    expect(playback?.streams).toEqual([{ url: entry.path, hls: entry.hls }]);
+    expect(playback?.key).toBe(item.key);
+  }
+  expect(item.streams[0].url).toBe(native.url);
+});
+
+test("mirror mode fails closed on an incomplete, mismatched or non-local cache", () => {
+  expect(mirrorPlayback(item)).toBeUndefined();
+  for (const changes of [{ path: undefined }, { item: { ...item, key: "other" } }, { path: native.url },
+    { path: "/__kanah_cast/" + id + "/media.mp4" }, { path: path + "../media.mp4" },
+    { path: path + "media.mp4?origin=foo" }, { hls: true }, { browser: false }, { id: crypto.randomUUID() }]) {
+    expect(mirrorPlayback(item, { ...saved, ...changes })).toBeUndefined();
+  }
+});
 
 test("offers a picker for network media without claiming that a receiver is connected", () => {
   expect(castStatus(native)).toEqual({ cast: "available" });

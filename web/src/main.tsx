@@ -6,14 +6,14 @@ import {
 } from "./content";
 import {
   api, defaultMovieSource, durableItem, episodeItem, getLibrary, getView, localTracks,
-  movieDetails, movieLanding, musicKey, playbackPath, readLocal, saveLocal, savePreference,
+  mirrorPlayback, movieDetails, movieLanding, musicKey, playbackPath, readLocal, saveLocal, savePreference,
   searchTracks, trackAssets, trackItem, withBuiltinSources, withSavedPlayback, type CacheInfo, type MediaItem,
   type Progress, type SavedMedia, type View,
 } from "./library";
-import { browserCacheInfo, deleteBrowserCache, hasCacheWorker, prepareCacheWorker, saveInBrowser } from "./browser-cache";
+import { browserCacheInfo, cachePrefix, deleteBrowserCache, hasCacheWorker, prepareCacheWorker, saveInBrowser } from "./browser-cache";
 import { TouchNav, useMediaQuery } from "./glass";
 import { equivalentEpisode, toggleFullscreen } from "./playback-ui";
-import { EpisodeGrid } from "./playback-controls";
+import { CacheCastDialog, EpisodeGrid } from "./playback-controls";
 import { SearchDialog } from "./search";
 import { SourceDialog, type SourceTab } from "./settings";
 import type { ChromeRow } from "./tv-chrome";
@@ -28,6 +28,7 @@ interface FilmSession {
   episode: number;
   item: MediaItem;
   playable: MediaItem;
+  mirrorId?: string;
   startAt: number;
   autoPlay: boolean;
 }
@@ -78,13 +79,14 @@ function App() {
   const activeSaves = useRef(new Set<string>());
   const [menu, setMenu] = useState(false);
   const [settings, setSettings] = useState<SourceTab>();
-  const [panel, setPanel] = useState<"lines" | "episodes">();
+  const [panel, setPanel] = useState<"lines" | "episodes" | { castId: string }>();
   const [message, setMessage] = useState("");
   const scene = useRef<SceneHandle>(null);
   const opened = useRef(new Set<View>());
   const overlay = menu || Boolean(settings || panel);
-  const keyboardState = useRef({ overlay, view });
-  keyboardState.current = { overlay, view };
+  const mirror = !!film?.mirrorId && view === "vod";
+  const keyboardState = useRef({ overlay, view, mirror });
+  keyboardState.current = { overlay, view, mirror };
   const confirm = useRef<{ timer: ReturnType<typeof setTimeout>; long: boolean } | null>(null);
 
   const recent = useMemo(() => Object.values(progress).filter(entry => entry.item.kind === "vod")
@@ -101,7 +103,7 @@ function App() {
       vodRequest.current?.abort();
       vodRequest.current = undefined;
       setVodState({ busy: "", error: "" });
-      setFilm(value => value && { ...value, autoPlay: false });
+      setFilm(value => value && { ...value, mirrorId: undefined, autoPlay: false });
     }
     if (previous === "music") {
       if (musicRequest.current) opened.current.delete("music");
@@ -143,6 +145,7 @@ function App() {
       if (event.isComposing || event.defaultPrevented) return;
       const toggleMenu = event.key === "ContextMenu" || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")
         || (!typing && !event.metaKey && !event.ctrlKey && (event.key.toLowerCase() === "m" || event.key === "/"));
+      if (state.mirror && (toggleMenu || ["l", "c"].includes(event.key.toLowerCase()))) return;
       if (toggleMenu) {
         event.preventDefault();
         if (event.repeat) return;
@@ -611,7 +614,7 @@ function App() {
       } else await deleteBrowserCache(entry.id);
     } else await api("/api/cache/" + entry.id, { method: "DELETE" });
     forgetSaved(entry);
-    if (entry.path && film?.playable.streams[0]?.url === entry.path) {
+    if (!mirror && entry.path && film?.playable.streams[0]?.url === entry.path) {
       if (film.item.streams.length) {
         setFilm({ ...film, playable: film.item, startAt: resumeAt(film.item.key), autoPlay: false });
       } else {
@@ -638,6 +641,34 @@ function App() {
     return saved[key]?.path ? "saved" : pending.has(key) ? "saving" : undefined;
   }
 
+  const cachedVideo = film ? saved[film.item.key] : undefined;
+  const playbackUrl = film?.playable.streams[0]?.url;
+  // Another tab can remove the file while the player still has buffered data.
+  // Exiting mirror mode must not silently reload the source or a stale URL.
+  const lostCache = (mirror && cachedVideo?.id !== film?.mirrorId) ||
+    ((playbackUrl?.startsWith(cachePrefix) || playbackUrl?.startsWith("/api/cache/")) && cachedVideo?.path !== playbackUrl);
+  function chooseCast(route: "mirror" | "public") {
+    setPanel(undefined);
+    const entry = film && savedRef.current[film.item.key];
+    if (!film || !entry?.path || typeof panel !== "object" || panel.castId !== entry.id) {
+      setMessage("缓存已变更，请重新选择。");
+      return;
+    }
+    if (route === "public") return scene.current?.startRelay();
+    const playable = mirrorPlayback(film.item, entry);
+    if (!playable) return setMessage("无法读取本机缓存，请重新缓存。");
+    vodRequest.current?.abort();
+    vodRequest.current = undefined;
+    setVodState({ busy: "", error: "" });
+    setFilm({ ...film, playable, mirrorId: entry.id, startAt: scene.current?.position() ?? 0, autoPlay: true });
+    setMessage("请在控制中心打开「屏幕镜像」，选择电视。");
+  }
+
+  function exitMirror() {
+    setFilm(value => value && { ...value, mirrorId: undefined });
+    setMessage("如已连接电视，请在控制中心停止镜像。");
+  }
+
   const filmEpisodes = film?.details.lines[film.line]?.episodes ?? [];
   const rows: ChromeRow[] = film ? filmEpisodes.map((episode, index) => {
     const item = episodeItem(library, film.details, film.sourceId, film.line, index);
@@ -657,27 +688,31 @@ function App() {
   const openLines = () => setPanel("lines");
 
   return <div className="tv-app" data-compact={compact} onContextMenu={event => {
-    if (overlay || compact || (event.target instanceof HTMLElement && event.target.closest("input,textarea"))) return;
+    if (mirror || overlay || compact || (event.target instanceof HTMLElement && event.target.closest("input,textarea"))) return;
     event.preventDefault();
     onMenu();
   }}>
     {view === "vod" && <TvScene kind="vod" handle={scene} compact={compact}
       onFullscreen={fullscreen} onLines={openLines} onEpisodes={() => setPanel("episodes")}
       openCache={cacheEnabled ? () => setSettings("cache") : undefined}
-      cachedVideo={film ? saved[film.item.key] : undefined}
+      cachedVideo={cachedVideo} onCastOptions={entry => setPanel({ castId: entry.id })}
+      onExitMirror={mirror ? exitMirror : undefined}
       lineName={film?.details.lines[film.line]?.label}
       description={film?.details.description} year={film?.details.year}
       menuOpen={overlay} onMenu={onMenu}
-      title={film?.item.title} rows={rows} selected={film?.episode} item={film?.playable}
+      title={film?.item.title} rows={mirror ? [] : rows} selected={film?.episode} item={lostCache ? undefined : film?.playable}
       startAt={film ? (film.autoPlay ? film.startAt : resumeAt(film.item.key)) : undefined}
-      autoPlay={film?.autoPlay} status={vodState.busy} error={vodState.error}
-      onRetry={retryMovie.current ?? (() => void loadFilmLanding())} onPosition={film && ((time, duration, end) => remember(film.item, time, duration, end)) || undefined}
+      autoPlay={film?.autoPlay} status={vodState.busy} error={lostCache
+        ? mirror ? "本机缓存已移除，请退出镜像模式。" : "缓存已移除，重试将从片源播放。"
+        : vodState.error}
+      onRetry={lostCache && film ? () => openStoredFilm(film.item) : retryMovie.current ?? (() => void loadFilmLanding())}
+      onPosition={film && ((time, duration, end) => remember(film.item, time, duration, end)) || undefined}
       onSelect={pickEpisode}
       onLong={cacheEnabled && film ? index => {
         if (!filmEpisodes[index]) { setSettings("cache"); return; }
         void saveCache(episodeItem(library, film.details, film.sourceId, film.line, index));
       } : undefined}
-      onEnded={film && film.episode + 1 < filmEpisodes.length
+      onEnded={!mirror && typeof panel !== "object" && film && film.episode + 1 < filmEpisodes.length
         ? () => selectEpisode(film.sourceId, film.details, film.line, film.episode + 1, true) : undefined} />}
     {view === "music" && <TvScene kind="music" handle={scene} compact={compact} menuOpen={overlay} onMenu={onMenu}
       openCache={cacheEnabled ? () => setSettings("cache") : undefined}
@@ -705,6 +740,8 @@ function App() {
     {panel === "episodes" && <Dialog title="选集" onClose={() => setPanel(undefined)}>
       <EpisodeGrid rows={rows} selected={film?.episode ?? 0} onPick={pickEpisode} />
     </Dialog>}
+    {typeof panel === "object" && <CacheCastDialog onClose={() => setPanel(undefined)}
+      onMirror={() => chooseCast("mirror")} onRelay={cachedVideo?.browser ? () => chooseCast("public") : undefined} />}
     {panel === "lines" && <Dialog title="播放线路与来源" className="tv-lines-dialog" onClose={() => setPanel(undefined)}>
       <div className="tv-options">
         {film?.details.lines.map((line, index) => <button key={line.id} type="button" aria-current={index === film.line ? "true" : undefined}
