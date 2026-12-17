@@ -1,0 +1,200 @@
+// The relay has already resolved upstream URLs. Only follow this one relay session,
+// and persist relative names so playback does not need that session again.
+const playlistType = "application/vnd.apple.mpegurl";
+const maxPlaylistBytes = 2 * 1024 ** 2;
+const maxPlaylists = 24;
+const maxAssets = 20_000;
+const commonTag = /^#EXT(?:M3U$|-X-(?:VERSION:|INDEPENDENT-SEGMENTS$|START:))/;
+const mediaTag = /^#EXT(?:INF:|-X-(?:TARGETDURATION:|MEDIA-SEQUENCE:|DISCONTINUITY-SEQUENCE:|PLAYLIST-TYPE:|I-FRAMES-ONLY$|ENDLIST$|BYTERANGE:|DISCONTINUITY$|PROGRAM-DATE-TIME:|BITRATE:))/;
+
+function attributes(line: string) {
+  // Retain quoting, including commas in CODECS and language names. Reject ambiguous
+  // URI attributes rather than writing an unreplaced second URL to the local file.
+  const start = line.indexOf(":") + 1;
+  const pattern = /\s*([A-Z0-9-]+)\s*=\s*("[^"]*"|[^",]+)\s*(?:,|$)/y;
+  const fields = new Map<string, string>();
+  pattern.lastIndex = start;
+  while (pattern.lastIndex < line.length) {
+    const match = pattern.exec(line);
+    if (!match || fields.has(match[1])) throw new Error("HLS 清单包含无效属性。");
+    fields.set(match[1], match[2].trim());
+  }
+  return {
+    get: (key: string) => fields.get(key)?.replace(/^"|"$/g, ""),
+    withUri: (name: string) => line.slice(0, start) + Array.from(fields, ([key, value]) =>
+      key + "=" + (key === "URI" ? '"' + name + '"' : value)).join(","),
+  };
+}
+
+async function playlistLines(response: Response) {
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxPlaylistBytes) throw new Error("HLS 清单过大。");
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  const length = response.headers.get("Content-Length");
+  if (length !== null && !response.headers.has("Content-Encoding") && Number(length) !== size) {
+    throw new Error("HLS 清单不完整，请重试。");
+  }
+  const lines = text.split(/\r\n?|\n/).map(line => line.trim()).filter(Boolean);
+  if (lines[0] !== "#EXTM3U") throw new Error("HLS 清单无效。");
+  if (lines.some(line => /^#EXT-X-(?:DEFINE:|SKIP:|GAP$)/.test(line))) {
+    throw new Error("这条 HLS 线路无法完整缓存。");
+  }
+  return lines;
+}
+
+function selectVariant(lines: string[]) {
+  const variants = lines.flatMap((line, index) => {
+    if (!line.startsWith("#EXT-X-STREAM-INF:")) return [];
+    const uri = lines[index + 1];
+    const attrs = attributes(line);
+    if (!uri || uri.startsWith("#") || attrs.get("URI") !== undefined) throw new Error("HLS 画质清单无效。");
+    return [{ line, uri, attrs }];
+  });
+  return variants.find(v => /\b(?:avc1|avc3)\b/i.test(v.attrs.get("CODECS") ?? "")) ??
+    variants.find(v => v.attrs.get("RESOLUTION")) ?? variants[0];
+}
+
+export async function saveHls(
+  root: URL,
+  first: Response,
+  read: (url: URL) => Promise<Response>,
+  write: (name: string, response: Response) => Promise<void>,
+): Promise<void> {
+  const session = root.pathname.match(/^\/api\/media\/[a-zA-Z0-9_-]{1,128}\//)?.[0];
+  const playlists = new Map<string, string>();
+  const visiting = new Set<string>();
+  const assets = new Map<string, string>();
+  let playlistCount = 0;
+
+  function source(value: string) {
+    let url: URL | undefined;
+    try { if (value && value.length <= 8192) url = new URL(value, root); } catch { /* reject below */ }
+    if (!session || !url || !/^https?:$/.test(url.protocol) || url.origin !== root.origin ||
+      (typeof location !== "undefined" && url.origin !== location.origin) ||
+      url.username || url.password || url.search || url.hash || !url.pathname.startsWith(session) ||
+      !/^[a-zA-Z0-9_-]{1,128}(?:\.[a-zA-Z0-9]{1,6})?$/.test(url.pathname.slice(session.length))) {
+      throw new Error("HLS 资源超出当前播放会话。");
+    }
+    return url;
+  }
+
+  async function load(url: URL, initial?: Response) {
+    const response = initial ?? await read(url);
+    if (response.status !== 200 || !response.body || response.redirected ||
+        (response.url && response.url !== url.href) || response.headers.has("Content-Range") ||
+        /^(?:text\/html|application\/json)/i.test(response.headers.get("Content-Type") ?? "")) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("无法完整读取 HLS 资源，请刷新后重试。");
+    }
+    return response;
+  }
+
+  function asset(uri: string) {
+    const url = source(uri);
+    const existing = assets.get(url.href);
+    if (existing) return existing;
+    if (assets.size >= maxAssets) throw new Error("HLS 分片过多。");
+    const ext = url.pathname.match(/\.(aac|ac3|flac|m4a|m4s|mp3|mp4|ogg|opus|ts|vtt|wav|webm)$/i)?.[1] ?? "bin";
+    const name = "part-" + (assets.size + 1) + "." + ext.toLowerCase();
+    assets.set(url.href, name);
+    return name;
+  }
+
+  function keyLine(line: string) {
+    const attrs = attributes(line);
+    const method = attrs.get("METHOD");
+    const uri = attrs.get("URI");
+    if (method === "NONE" && !uri) return line;
+    if (method !== "AES-128" || (attrs.get("KEYFORMAT") ?? "identity") !== "identity" || !uri) {
+      throw new Error("此 HLS 加密格式不支持缓存。");
+    }
+    return attrs.withUri(asset(uri));
+  }
+
+  async function playlist(url: URL, initial?: Response): Promise<string> {
+    const existing = playlists.get(url.href);
+    if (existing) return existing;
+    if (visiting.has(url.href) || visiting.size >= 5 || playlistCount >= maxPlaylists) {
+      throw new Error("HLS 清单嵌套过多或包含循环。");
+    }
+    visiting.add(url.href);
+    const index = playlistCount++;
+    const name = index ? "list-" + index + ".m3u8" : "index.m3u8";
+    const lines = await playlistLines(await load(url, initial));
+    const variant = selectVariant(lines);
+    const output: string[] = [];
+    if (variant) {
+      for (const line of lines) {
+        if (commonTag.test(line)) output.push(line);
+        if (line.startsWith("#EXT-X-SESSION-KEY:")) output.push(keyLine(line));
+        if (!line.startsWith("#EXT-X-MEDIA:")) continue;
+        const attrs = attributes(line);
+        const type = attrs.get("TYPE");
+        if (!type || !attrs.get("GROUP-ID") || variant.attrs.get(type) !== attrs.get("GROUP-ID")) continue;
+        const uri = attrs.get("URI");
+        output.push(uri === undefined ? line : attrs.withUri(await playlist(source(uri))));
+      }
+      output.push(variant.line, await playlist(source(variant.uri)));
+    } else {
+      if (!lines.includes("#EXT-X-ENDLIST")) throw new Error("直播流无法缓存，请选择点播视频。");
+      let segments = 0;
+      for (const line of lines) {
+        if (!line.startsWith("#")) {
+          // Save a shared byte-range resource once, including its initialization bytes.
+          output.push(asset(line));
+          segments++;
+        } else if (line.startsWith("#EXT-X-KEY:")) {
+          output.push(keyLine(line));
+        } else if (line.startsWith("#EXT-X-MAP:")) {
+          const attrs = attributes(line);
+          output.push(attrs.withUri(asset(attrs.get("URI") ?? "")));
+        } else if (commonTag.test(line) || mediaTag.test(line)) {
+          output.push(line);
+        }
+      }
+      if (!segments) throw new Error("HLS 清单没有可缓存的分片。");
+    }
+    await write(name, new Response(output.join("\n") + "\n", { headers: { "Content-Type": playlistType } }));
+    visiting.delete(url.href);
+    playlists.set(url.href, name);
+    return name;
+  }
+
+  await playlist(source(root.href), first);
+  const pending = assets.entries();
+  let failure: { cause: unknown } | undefined;
+  async function worker() {
+    try {
+      for (const [href, name] of pending) {
+        if (failure) break;
+        const response = await load(new URL(href));
+        if (failure) {
+          await response.body?.cancel().catch(() => {});
+          break;
+        }
+        await write(name, response);
+      }
+    } catch (cause) {
+      failure ??= { cause };
+    }
+  }
+  // Wait for outstanding writes before the caller discards its staging area.
+  await Promise.all(Array.from({ length: Math.min(4, assets.size) }, worker));
+  if (failure) throw failure.cause;
+}

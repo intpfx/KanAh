@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useImperativeHandle, useRef, useState, type
 import { LoaderCircle, Maximize, Minimize } from "lucide-react";
 import { useMediaQuery } from "./glass";
 import { EpisodeGrid, MediaActions, SceneTools, Timeline, Transport } from "./playback-controls";
-import { type MediaItem, type PlaybackKind } from "./library";
+import { type MediaItem, type PlaybackKind, type SavedMedia } from "./library";
 import { activeLyricIndex, formatTime, type LyricLine } from "./content";
 import { ChromeRows, ChromeTitle, frameTheme, type ChromeRow } from "./tv-chrome";
 import { initialPlayerState, Player, type PlayerHandle, type PlayerState } from "./player";
@@ -29,6 +29,8 @@ interface TvSceneProps {
   description?: string;
   year?: string;
   cache?: ChromeRow["cache"];
+  cachedVideo?: SavedMedia;
+  openCache?: () => void;
   title?: string;
   subtitle?: string;
   item?: MediaItem;
@@ -51,7 +53,7 @@ interface TvSceneProps {
 }
 
 export function TvScene({
-  kind, compact, onLines, onEpisodes, onFullscreen, lineName, cache,
+  kind, compact, onLines, onEpisodes, onFullscreen, lineName, cache, cachedVideo, openCache,
   title, subtitle, description, year, item, cover, lyrics = [], rows = [], selected = 0,
   startAt, autoPlay, status, error, menuOpen, handle, onMenu, onSelect,
   onLong, onRetry, onPosition, onEnded,
@@ -74,7 +76,7 @@ export function TvScene({
   const visibleLyric = hotLyric ?? activeLyric;
   const failure = error || play.error;
   const displayStatus = failure || status || (play.phase === "buffering" ? "正在缓冲…" : "");
-  const hideWhilePlaying = video && shown && play.phase === "playing" && !menuOpen && !dragging && !play.mutedStart;
+  const hideWhilePlaying = video && shown && play.phase === "playing" && !menuOpen && !dragging && !play.mutedStart && !play.castReady && !play.castMessage;
   const controlsVisible = shown || !video || play.phase !== "playing";
   const isLoading = !!status || (!!item && play.phase === "loading" && !failure);
   const detail = video ? [year, item?.subtitle].filter(Boolean).join(" · ") : subtitle;
@@ -181,10 +183,11 @@ export function TvScene({
     onDrag={drag => { setDragging(drag); interact(); }} />;
   const transport = item && !failure && !isLoading && <Transport play={play} toggle={toggle}
     step={delta => { interact(); player.current?.step(delta); }} />;
+  const currentCache = video ? (cachedVideo?.path ? "saved" : rows[selected]?.cache) : cache;
+  const cacheAction = onLong ? () => onLong(selected) : openCache;
   const actions = <MediaActions lineName={lineName} onLines={onLines}
     onEpisodes={immersive && rows.length ? onEpisodes : undefined}
-    cache={video ? rows[selected]?.cache : cache}
-    onCache={onLong && (!video || rows.length) ? () => onLong(selected) : undefined} />;
+    cache={currentCache} onCache={cacheAction} manage={!item} />;
 
   return <main className={"tv-scene tv-" + kind} aria-label={video ? "流媒体" : "音乐"}
     data-immersive={immersive} data-visible={controlsVisible}
@@ -195,10 +198,12 @@ export function TvScene({
     {!video && <div className="tv-music-veil" />}
     {/* Rebuild only the glass surfaces when the toolbar changes layout, never the player. */}
     <SceneTools key={immersive ? "immersive" : compact ? "touch" : "wide"} video={video} play={play} onMenu={onMenu} fullscreen={fullscreen}
+      cache={currentCache} manage={!item} onCache={!compact ? cacheAction : undefined}
       onLines={!compact ? onLines : undefined} onFullscreen={!compact && item ? onFullscreen : undefined}
+      onCancelCast={() => player.current?.cancelCast()}
       onCast={video && item ? () => { interact(); player.current?.cast(); } : undefined} />
     <div className="media-stage">
-      {item && <Player key={item.key} item={item} handle={player} startAt={startAt} autoPlay={autoPlay}
+      {item && <Player key={item.key} item={item} cachedVideo={cachedVideo} handle={player} startAt={startAt} autoPlay={autoPlay}
         onState={setPlay} onPosition={onPosition} onEnded={onEnded}
         onVideoFrame={video && !compact ? node => setTheme(frameTheme(node)) : undefined} />}
       {(!compact || video) && <button data-stage="true" className="tv-stage-control" type="button"

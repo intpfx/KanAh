@@ -1,8 +1,9 @@
 import { useEffect, useImperativeHandle, useRef, type Ref } from "react";
 import type Hls from "hls.js";
 import { createCastControl, type CastState } from "./cast";
+import { connectCachedVideo } from "./cache-cast";
 import { httpUrl } from "./content";
-import { playbackPath, readLocal, savePreference, type MediaItem } from "./library";
+import { playbackPath, readLocal, savePreference, type MediaItem, type SavedMedia } from "./library";
 
 export interface PlayerState {
   phase: "loading" | "ready" | "playing" | "buffering" | "error";
@@ -11,16 +12,18 @@ export interface PlayerState {
   mutedStart: boolean;
   error: string;
   cast: CastState;
+  castReady: boolean;
   castMessage: string;
 }
 
 export const initialPlayerState: PlayerState = {
   phase: "loading", position: 0, duration: 0, mutedStart: false, error: "",
-  cast: "unavailable", castMessage: "",
+  cast: "unavailable", castReady: false, castMessage: "",
 };
 
 export interface PlayerHandle {
   cast: () => void;
+  cancelCast: () => void;
   toggle: () => void;
   retry: () => void;
   seek: (seconds: number) => void;
@@ -63,6 +66,7 @@ function storeFrame(key: string, video: HTMLVideoElement) {
 }
 
 interface PlayerProps {
+  cachedVideo?: SavedMedia;
   item: MediaItem;
   startAt?: number;
   autoPlay?: boolean;
@@ -76,12 +80,14 @@ interface PlayerProps {
 export function Player(props: PlayerProps) {
   const { item, startAt = 0, autoPlay = false, handle } = props;
   const element = useRef<HTMLMediaElement>(null);
+  const cacheChanged = useRef<() => void>(() => {});
   const callbacks = useRef(props);
   const control = useRef<PlayerHandle | null>(null);
   callbacks.current = props;
 
   useImperativeHandle(handle, () => ({
     cast: () => control.current?.cast(),
+    cancelCast: () => control.current?.cancelCast(),
     toggle: () => control.current?.toggle(),
     retry: () => control.current?.retry(),
     seek: seconds => control.current?.seek(seconds),
@@ -115,7 +121,27 @@ export function Player(props: PlayerProps) {
       callbacks.current.onState(state);
     }
 
-    const cast = video && createCastControl(video, lifecycle.signal, send);
+    let bridge: AbortController | undefined;
+    let castPath = "";
+    let boundCache: SavedMedia | undefined;
+    let choiceDeadline: ReturnType<typeof setTimeout> | undefined;
+    cacheChanged.current = () => {
+      if (boundCache && boundCache.path !== callbacks.current.cachedVideo?.path) {
+        clearTimeout(choiceDeadline);
+        bridge?.abort();
+        bridge = undefined;
+        boundCache = undefined;
+        castPath = "";
+        reset();
+        send({ castReady: false, phase: "error", error: "缓存已移除，投屏已停止。" });
+      }
+    };
+    const cast = video && createCastControl(video, lifecycle.signal, update => {
+      const disconnected = (state.cast === "connected" || state.cast === "connecting") && update.cast === "available";
+      if (update.cast === "connected") clearTimeout(choiceDeadline);
+      send(update);
+      if (disconnected && bridge) restoreCache(update.castMessage);
+    });
     const originalRemoteDisabled = video?.disableRemotePlayback;
 
     function progress(saveImage = false) {
@@ -178,6 +204,13 @@ export function Player(props: PlayerProps) {
       ready = true;
       send({ phase: media.paused ? "ready" : "playing", error: "" });
       if (first && wantPlay) void play(true);
+      if (first && castPath) {
+        send({ castReady: true });
+        choiceDeadline = setTimeout(() => {
+          if (bridge && state.cast !== "connected") restoreCache("未选择电视，已返回本机缓存。");
+        }, 60_000);
+        cast?.feedback("缓存已就绪，点「选择电视」开始投屏。请保持页面打开。");
+      }
     }
 
     function playing() {
@@ -196,6 +229,7 @@ export function Player(props: PlayerProps) {
     function ended() {
       finished = true;
       progress(true);
+      if (bridge) restoreCache();
       callbacks.current.onEnded?.();
     }
 
@@ -221,10 +255,64 @@ export function Player(props: PlayerProps) {
       media.load();
     }
 
-    async function open(index: number, guessHls = false) {
+    function restoreCache(message = "") {
+      clearTimeout(choiceDeadline);
+      bridge?.abort();
+      bridge = undefined;
+      const resetPath = castPath;
+      castPath = "";
+      send({ castReady: false });
+      if (resetPath && !lifecycle.signal.aborted && boundCache?.path) {
+        resumeAt = media.currentTime || resumeAt;
+        wantPlay = !media.paused && !media.ended;
+        void open(0, false, boundCache.path);
+      }
+      if (message) cast?.feedback(message);
+    }
+
+    async function requestCast() {
+      if (!cast || !video) return;
+      const cached = callbacks.current.cachedVideo;
+      if (state.cast === "connected" || state.cast === "connecting" || !cached?.browser || !cached.path || state.castReady) {
+        const session = bridge;
+        const accepted = await cast.request();
+        if (accepted === false && session && session === bridge && state.cast !== "connected") {
+          restoreCache(state.castMessage);
+        }
+        return;
+      }
+      if (bridge) return;
+      if (cached.hls && !video.canPlayType("application/vnd.apple.mpegurl")) {
+        cast.feedback("此浏览器无法原生投屏 HLS 缓存，请在支持原生 HLS 的设备上缓存并播放。");
+        return;
+      }
+      if (!video.remote?.prompt && !("webkitShowPlaybackTargetPicker" in video)) {
+        cast.feedback("当前浏览器没有投屏选择器。");
+        return;
+      }
+      const current = bridge = new AbortController();
+      const signal = AbortSignal.any([current.signal, lifecycle.signal]);
+      try {
+        cast.feedback("正在准备缓存投屏…");
+        const path = await connectCachedVideo(cached, signal, () => {
+          if (!signal.aborted) restoreCache("缓存投屏已断开，请保持页面打开并重试。");
+        });
+        if (signal.aborted) return;
+        if (callbacks.current.cachedVideo?.id !== cached.id) return restoreCache();
+        boundCache = cached;
+        castPath = path;
+        resumeAt = media.currentTime;
+        wantPlay = !media.paused;
+        await open(0, false, castPath);
+      } catch {
+        if (!signal.aborted) restoreCache("缓存投屏连接失败，请检查网络后重试。");
+      }
+    }
+
+    async function open(index: number, guessHls = false, override?: string) {
       const previous = ++serial;
       reset();
-      const target = item.streams[index];
+      const target = override ? { url: override, hls: callbacks.current.cachedVideo?.hls } : item.streams[index];
       if (!target) {
         send({ phase: "error", error: "暂时无法播放，请重试或切换线路。" });
         return;
@@ -237,6 +325,7 @@ export function Player(props: PlayerProps) {
 
       const fail = (message?: string) => {
         if (!active()) return;
+        if (castPath) return restoreCache("缓存投屏加载失败，已返回本机播放。");
         if (Number.isFinite(media.currentTime) && media.currentTime > 0) resumeAt = media.currentTime;
         if (!media.paused) wantPlay = true;
         const fallback = video && !isHls && !/\.(?:mp4|m4v|webm|mov|ogv)(?:$|[?#])/i.test(target.url);
@@ -252,7 +341,7 @@ export function Player(props: PlayerProps) {
         ? httpUrl(target.url) : undefined;
       const direct = videoUrl?.startsWith("https://") ?? false;
       try {
-        const path = direct && videoUrl ? videoUrl : await playbackPath({ ...target, hls: isHls }, signal);
+        const path = override ?? (direct && videoUrl ? videoUrl : await playbackPath({ ...target, hls: isHls }, signal));
         if (!active()) return;
         const reportMediaError = async (responseText?: string) => {
           if (!active()) return;
@@ -277,16 +366,17 @@ export function Player(props: PlayerProps) {
         media.onerror = () => { void reportMediaError(); };
         timeout = setTimeout(() => fail("起播超时，请重试或切换来源。"), 18_000);
         loaded = true;
-        if (!isHls || media.canPlayType("application/vnd.apple.mpegurl")) {
+        // Native HLS can fetch segments outside the service worker. Use the
+        // in-page demuxer for local playlists, and native playback for the TV URL.
+        const native = !!media.canPlayType("application/vnd.apple.mpegurl");
+        const preferMse = isHls && (!native || path.startsWith("/__kanah_cache/"));
+        const HlsClient = preferMse ? (await import("hls.js")).default : undefined;
+        if (!active()) return;
+        if (!HlsClient?.isSupported()) {
+          if (isHls && !native) return fail("当前浏览器无法解码 HLS。");
           media.src = path;
           cast?.setSource("native");
         } else {
-          const { default: HlsClient } = await import("hls.js");
-          if (!active()) return;
-          if (!HlsClient.isSupported()) {
-            fail("当前浏览器无法解码 HLS。");
-            return;
-          }
           const client = new HlsClient({ maxBufferLength: 30 });
           hls = client;
           let recovered = false;
@@ -317,11 +407,12 @@ export function Player(props: PlayerProps) {
 
     media.volume = Math.max(0, Math.min(1, originalVolume));
     control.current = {
-      cast: () => { void cast?.request(); },
+      cast: () => { void requestCast(); },
+      cancelCast: () => { if (bridge && state.cast !== "connected") restoreCache(); },
       toggle() {
         if (state.phase === "error") {
           wantPlay = true;
-          void open(0);
+          void open(0, false, boundCache?.path);
         } else if (attemptedMuted && !media.paused) {
           media.muted = false;
           attemptedMuted = false;
@@ -339,7 +430,7 @@ export function Player(props: PlayerProps) {
           if (loaded) void play(false);
         }
       },
-      retry() { wantPlay = true; void open(0); },
+      retry() { wantPlay = true; void open(0, false, boundCache?.path); },
       seek,
       step: delta => seek(media.currentTime + delta),
     };
@@ -349,12 +440,17 @@ export function Player(props: PlayerProps) {
     };
     for (const [event, listener] of Object.entries(listeners)) media.addEventListener(event, listener);
     const onHide = () => { if (document.visibilityState === "hidden") progress(true); };
-    const onPageHide = () => progress(true);
+    const onPageHide = () => {
+      progress(true);
+      if (bridge) restoreCache();
+    };
     document.addEventListener("visibilitychange", onHide);
     window.addEventListener("pagehide", onPageHide);
     void open(0);
     return () => {
+      clearTimeout(choiceDeadline);
       lifecycle.abort();
+      cacheChanged.current = () => {};
       progress(true);
       control.current = null;
       for (const [event, listener] of Object.entries(listeners)) media.removeEventListener(event, listener);
@@ -363,6 +459,8 @@ export function Player(props: PlayerProps) {
       reset();
     };
   }, [item, autoPlay]);
+
+  useEffect(() => cacheChanged.current(), [props.cachedVideo?.path]);
 
   const place = (node: HTMLMediaElement | null) => { element.current = node; };
   return item.kind === "music"

@@ -15,8 +15,11 @@ const modes = [["api", "MacCMS"], ["tvbox", "TVBox"], ["direct", "视频链接"]
 const literalInput = { autoCapitalize: "none", autoCorrect: "off", spellCheck: false } as const;
 const maxPlaylistBytes = 4 * 1024 * 1024;
 
-export function SourceDialog({ cacheEnabled, initialTab, library, saved, pending, onChange, onRemoveCache, onPlayCache, onClose }: {
+export function SourceDialog({ cacheEnabled, browserCache, transfers, onCancel, initialTab, library, saved, pending, onChange, onRemoveCache, onPlayCache, onClose }: {
   cacheEnabled: boolean;
+  browserCache: boolean;
+  transfers: Record<string, number>;
+  onCancel: (key: string) => void;
   initialTab: SourceTab;
   library: Library;
   saved: Record<string, SavedMedia>;
@@ -37,7 +40,8 @@ export function SourceDialog({ cacheEnabled, initialTab, library, saved, pending
     <div className="settings-panel">
       {tab === "vod" && <VodSettings sources={library.sources} movies={library.movies} change={onChange} />}
       {tab === "music" && <MusicSettings tracks={library.tracks} change={onChange} />}
-      {tab === "cache" && <CacheSettings entries={Object.values(saved)} pending={pending} remove={onRemoveCache}
+      {tab === "cache" && browserCache && <p className="muted">缓存保存在当前浏览器。下载和投屏期间请保持页面打开，清除站点数据会移除缓存。</p>}
+      {tab === "cache" && <CacheSettings transfers={transfers} cancel={onCancel} entries={Object.values(saved)} pending={pending} remove={onRemoveCache}
         play={entry => { onClose(); onPlayCache(entry); }} />}
     </div>
   </Dialog>;
@@ -230,7 +234,8 @@ function MusicSettings({ tracks, change }: { tracks: Track[]; change: UpdateLibr
   </>;
 }
 
-function CacheSettings({ entries, pending, remove, play }: {
+function CacheSettings({ entries, pending, remove, play, transfers, cancel }: {
+  transfers: Record<string, number>; cancel: (key: string) => void;
   entries: SavedMedia[]; pending: Set<string>; remove: (entry: SavedMedia) => Promise<void>; play: (entry: SavedMedia) => void;
 }) {
   const [confirm, setConfirm] = useState("");
@@ -243,7 +248,7 @@ function CacheSettings({ entries, pending, remove, play }: {
       {entries.map(entry => <div className="settings-row" key={entry.id}>
         {entry.item.kind === "music" ? <Music2 size={19} /> : <Clapperboard size={19} />}
         <span className="row-text"><strong>{entry.item.title}</strong>
-          <span>{[entry.item.subtitle, pending.has(entry.item.key) ? "正在缓存" : sizeLabel(entry.size)].filter(Boolean).join(" · ")}</span></span>
+          <span>{[entry.item.subtitle, pending.has(entry.item.key) ? "正在缓存 " + (transfers[entry.item.key] ? sizeLabel(transfers[entry.item.key]) : "") : entry.path ? sizeLabel(entry.size) : "等待完成"].filter(Boolean).join(" · ")}</span></span>
         {confirm === entry.id ? <>
           <button type="button" className="quiet-button" onClick={() => setConfirm("")}>取消</button>
           <button type="button" className="button danger compact" disabled={deleting === entry.id} onClick={() => {
@@ -253,6 +258,7 @@ function CacheSettings({ entries, pending, remove, play }: {
               .finally(() => setDeleting(""));
           }}>删除</button>
         </> : <>
+          {transfers[entry.item.key] !== undefined && <button type="button" className="quiet-button" onClick={() => cancel(entry.item.key)}>取消缓存</button>}
           {entry.path && <button type="button" className="button compact" onClick={() => play(entry)}>播放</button>}
           {!pending.has(entry.item.key) && <RemoveButton title={entry.item.title} onClick={() => setConfirm(entry.id)} />}
         </>}

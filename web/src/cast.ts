@@ -74,6 +74,7 @@ export function createCastControl(video: AirPlayVideo, signal: AbortSignal,
   signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
 
   return {
+    feedback: refresh,
     setSource(next: VideoSource) {
       source = next;
       revision++;
@@ -83,17 +84,19 @@ export function createCastControl(video: AirPlayVideo, signal: AbortSignal,
     async request() {
       if (pending || signal.aborted) return;
       const { reason } = status();
-      if (reason) return refresh(reason);
+      if (reason) { refresh(reason); return false; }
       const current = revision;
       pending = true;
       try {
         // Both pickers require the original user gesture, including to switch back to local playback.
         if (video.webkitShowPlaybackTargetPicker) video.webkitShowPlaybackTargetPicker();
         else if (remote?.prompt) await remote.prompt();
-        else return refresh("请在系统投屏菜单中切换设备。");
+        else { refresh("请在系统投屏菜单中切换设备。"); return false; }
         if (current === revision) refresh();
+        return true;
       } catch (error) {
         if (current === revision) refresh(castError(error instanceof Error ? error.name : ""));
+        return false;
       } finally {
         if (current === revision) pending = false;
       }

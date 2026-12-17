@@ -1,3 +1,4 @@
+import { cachePrefix, prepareCacheWorker } from "./browser-cache";
 import {
   emptyLibrary, localMovies, xiguaSource,
   type Library, type MovieDetails, type MovieInfo, type MovieSource, type Stream, type Track, type TrackAssets,
@@ -26,6 +27,7 @@ export interface Progress {
 }
 
 export interface SavedMedia {
+  browser?: boolean;
   id: string;
   item: MediaItem;
   path?: string;
@@ -175,6 +177,7 @@ export function localTracks(library: Library) {
 }
 
 export function playbackPath(stream: Stream, signal?: AbortSignal): Promise<string> {
+  if (stream.url.startsWith(cachePrefix)) return prepareCacheWorker().then(() => stream.url);
   if (stream.url.startsWith("/api/cache/") || stream.url.startsWith("/api/media/")) return Promise.resolve(stream.url);
   return api<{ path: string }>("/api/media", {
     data: { url: stream.url, headers: stream.headers, hls: stream.hls }, signal,

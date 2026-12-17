@@ -1,9 +1,11 @@
 import { fileURLToPath } from "node:url";
 import page from "./index.html";
+import { createCastBridge, type CastPeer } from "./server/cast-bridge";
 import { createMediaCache } from "./server/media-cache";
 import { handleSourceApi } from "./server/sources";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+const offlineWorker = Bun.file(here("./offline.js"));
 const drawable = {
   settings: "ic_search_settings",
   vod: "ic_search_tab_vod",
@@ -76,7 +78,9 @@ if (publicUrl && (publicUrl.protocol !== "https:" || publicUrl.origin !== public
 
 const port = Number(Bun.env.KANAH_PORT || 5217);
 if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("KANAH_PORT 需要是有效的端口号。");
-const server = Bun.serve({
+const castBridge = createCastBridge();
+const server = Bun.serve<CastPeer>({
+  websocket: castBridge.websocket,
   hostname: publicUrl ? "0.0.0.0" : "127.0.0.1",
   port,
   maxRequestBodySize: 256 * 1024,
@@ -85,7 +89,22 @@ const server = Bun.serve({
   development: Bun.env.KANAH_DEV === "1",
   async fetch(request, server) {
     const pathname = new URL(request.url).pathname;
+    if (publicOrigin && pathname.startsWith("/__kanah_cast/")) {
+      return castBridge.handle(request, server, publicOrigin);
+    }
     if (!pathname.startsWith("/api/")) {
+      if (pathname === "/offline.js") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
+        }
+        return new Response(request.method === "HEAD" ? null : offlineWorker, { headers: {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "Service-Worker-Allowed": "/",
+          "Cross-Origin-Resource-Policy": "same-origin",
+          "X-Content-Type-Options": "nosniff",
+        } });
+      }
       if (pathname.startsWith("/fonts/")) {
         const font = serveFont(pathname, request.method);
         if (font) return font;
@@ -105,7 +124,7 @@ const server = Bun.serve({
       return problem(415, "请求格式须为 JSON。");
     }
     if (pathname === "/api/capabilities" && request.method === "GET") {
-      return Response.json({ mediaCache: !publicUrl }, { headers: { "Cache-Control": "no-store" } });
+      return Response.json({ mediaCache: !publicUrl, browserCache: !!publicUrl }, { headers: { "Cache-Control": "no-store" } });
     }
     if (publicUrl && (pathname === "/api/cache" || pathname.startsWith("/api/cache/"))) {
       return problem(404, "公网实例未提供共享媒体缓存。");

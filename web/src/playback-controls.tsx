@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Cast, Check, CheckCheck, Download, Layers, ListVideo, LoaderCircle, Maximize,
-  Minimize, Pause, Play, RotateCcw, RotateCw, Search, Volume2,
+  Minimize, Pause, Play, RotateCcw, RotateCw, Search, Volume2, X,
 } from "lucide-react";
 import { formatTime } from "./content";
 import { GlassButton, GlassPane } from "./glass";
@@ -9,24 +9,36 @@ import { sliderValue } from "./playback-ui";
 import type { PlayerState } from "./player";
 import type { ChromeRow } from "./tv-chrome";
 
-export function SceneTools({ video, play, onMenu, onCast, onLines, onFullscreen, fullscreen }: {
+function cacheLabel(cache: ChromeRow["cache"], manage: boolean) {
+  if (manage) return "缓存管理";
+  return cache === "saving" ? "缓存中" : cache === "saved" ? "已缓存" : "缓存";
+}
+
+export function SceneTools({ video, play, onMenu, cache, manage, onCache, onCast, onCancelCast, onLines, onFullscreen, fullscreen }: {
+  cache?: ChromeRow["cache"]; manage: boolean; onCache?: () => void;
   video: boolean; play: PlayerState; onMenu: () => void; onCast?: () => void;
-  onLines?: () => void; onFullscreen?: () => void; fullscreen: boolean;
+  onCancelCast?: () => void; onLines?: () => void; onFullscreen?: () => void; fullscreen: boolean;
 }) {
   const connected = play.cast === "connected";
   const casting = play.cast === "connecting";
-  const text = connected ? "投屏中" : casting ? "连接中" : "投屏";
+  const text = connected ? "投屏中" : casting ? "连接中" : play.castReady ? "选择电视" : cache === "saved" ? "投屏缓存" : "投屏";
   return <header className="scene-tools">
     <button type="button" className="search-launch" data-glass-host="" aria-haspopup="dialog"
       title="打开菜单 · M" onClick={onMenu}>
       <GlassPane /><Search size={20} /><span>{video ? "搜索影视" : "搜索歌曲或歌手"}</span>
     </button>
+    {onCache && <GlassButton className="glass-action cache-action" pull={false} onClick={onCache}>
+      {cache === "saving" ? <LoaderCircle className="spinner" /> : cache === "saved" ? <CheckCheck /> : <Download />}
+      <span>{cacheLabel(cache, manage)}</span>
+    </GlassButton>}
     {onLines && <GlassButton className="glass-action desktop-tool" pull={false} onClick={onLines}
       aria-label="播放线路与来源" title="播放线路与来源 · L"><Layers /></GlassButton>}
     {onCast && <GlassButton className="glass-action cast-action" pull={false} onClick={onCast}
       aria-pressed={connected} aria-busy={casting} title={connected ? "切换或断开投屏" : "投屏到电视"}>
       {casting ? <LoaderCircle className="spinner" /> : <Cast />}<span>{text}</span>
     </GlassButton>}
+    {play.castReady && !connected && <GlassButton className="glass-action desktop-tool" pull={false}
+      aria-label="取消缓存投屏" title="取消缓存投屏" onClick={onCancelCast}><X /></GlassButton>}
     {onFullscreen && <GlassButton className="glass-action desktop-tool" pull={false}
       aria-label={fullscreen ? "退出全屏" : "全屏"} onClick={onFullscreen}>
       {fullscreen ? <Minimize /> : <Maximize />}
@@ -57,8 +69,8 @@ export function EpisodeGrid({ rows, selected, onPick }: {
   </div>;
 }
 
-export function MediaActions({ lineName, cache, onLines, onEpisodes, onCache }: {
-  lineName?: string; cache?: ChromeRow["cache"]; onLines?: () => void;
+export function MediaActions({ lineName, cache, manage, onLines, onEpisodes, onCache }: {
+  lineName?: string; cache?: ChromeRow["cache"]; manage: boolean; onLines?: () => void;
   onEpisodes?: () => void; onCache?: () => void;
 }) {
   return <div className="media-actions">
@@ -66,9 +78,9 @@ export function MediaActions({ lineName, cache, onLines, onEpisodes, onCache }: 
     {onLines && <button type="button" onClick={onLines} aria-label="切换线路">
       <Layers /><span>{lineName || "线路"}</span>
     </button>}
-    {onCache && <button type="button" disabled={cache === "saving"} onClick={onCache}>
+    {onCache && <button className="cache-action" type="button" onClick={onCache}>
       {cache === "saved" ? <CheckCheck /> : <Download />}
-      {cache === "saving" ? "缓存中" : cache === "saved" ? "已缓存" : "缓存"}
+      {cacheLabel(cache, manage)}
     </button>}
   </div>;
 }

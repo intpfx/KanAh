@@ -10,6 +10,7 @@ import {
   searchTracks, trackAssets, trackItem, withBuiltinSources, withSavedPlayback, type CacheInfo, type MediaItem,
   type Progress, type SavedMedia, type View,
 } from "./library";
+import { browserCacheInfo, deleteBrowserCache, hasCacheWorker, prepareCacheWorker, saveInBrowser } from "./browser-cache";
 import { TouchNav, useMediaQuery } from "./glass";
 import { equivalentEpisode, toggleFullscreen } from "./playback-ui";
 import { EpisodeGrid } from "./playback-controls";
@@ -67,7 +68,10 @@ function App() {
   const musicRequest = useRef<AbortController | undefined>(undefined);
   const [progress, setProgress] = useState(() => recoverRecords<Progress>("progress"));
   const progressRef = useRef(progress);
-  const [cacheEnabled, setCacheEnabled] = useState(false);
+  const [cacheMode, setCacheMode] = useState<"browser" | "server" | undefined>(() => hasCacheWorker() ? "browser" : undefined);
+  const cacheEnabled = !!cacheMode;
+  const [transfers, setTransfers] = useState<Record<string, number>>({});
+  const downloads = useRef(new Map<string, AbortController>());
   const [saved, setSaved] = useState(() => recoverRecords<SavedMedia>("saved"));
   const savedRef = useRef(saved);
   const [pending, setPending] = useState(new Set<string>());
@@ -228,16 +232,24 @@ function App() {
   }
 
   function writeSaved(update: (state: Record<string, SavedMedia>) => Record<string, SavedMedia>) {
-    const next = update(savedRef.current);
+    const next = update(recoverRecords<SavedMedia>("saved"));
     saveLocal("saved", next);
     savedRef.current = next;
     setSaved(next);
   }
 
+  function completeSaved(entry: SavedMedia, info: CacheInfo) {
+    const key = entry.item.key;
+    writeSaved(previous => {
+      if (info.id !== entry.id || previous[key]?.id !== entry.id) throw new Error("缓存项目已变更。");
+      return { ...previous, [key]: { ...entry, ...info } };
+    });
+  }
+
   function forgetSaved(entry: SavedMedia) {
     writeSaved(previous => {
       const next = { ...previous };
-      delete next[entry.item.key];
+      if (next[entry.item.key]?.id === entry.id) delete next[entry.item.key];
       return next;
     });
   }
@@ -251,13 +263,13 @@ function App() {
         await Promise.all(entries.slice(index, index + 8).map(async entry => {
           try {
             const response = await fetch("/api/cache/" + entry.id, { signal: abort.signal });
-            if (abort.signal.aborted || activeSaves.current.has(entry.item.key) || savedRef.current[entry.item.key] !== entry) return;
+            if (abort.signal.aborted || activeSaves.current.has(entry.item.key) || savedRef.current[entry.item.key]?.id !== entry.id) return;
             if (response.status === 404) forgetSaved(entry);
             else if (response.status === 202) waiting.push(entry);
             else if (response.status === 200 && !entry.path) {
               const info = await response.json() as CacheInfo;
-              if (!abort.signal.aborted && savedRef.current[entry.item.key] === entry) {
-                writeSaved(previous => ({ ...previous, [entry.item.key]: { ...entry, ...info } }));
+              if (!abort.signal.aborted && savedRef.current[entry.item.key]?.id === entry.id) {
+                completeSaved(entry, info);
               }
             }
           } catch { /* Keep local references when the service is temporarily unavailable. */ }
@@ -265,12 +277,57 @@ function App() {
       }
       if (waiting.length && !abort.signal.aborted) timer = setTimeout(() => void reconcile(waiting), 2200);
     };
-    void api<{ mediaCache: boolean }>("/api/capabilities", { signal: abort.signal }).then(capabilities => {
-      if (abort.signal.aborted || !capabilities.mediaCache) return;
-      setCacheEnabled(true);
-      return reconcile(Object.values(savedRef.current));
-    }).catch(() => { /* Playback remains usable without the optional cache service. */ });
-    return () => { clearTimeout(timer); abort.abort(); };
+    async function restoreBrowserCache() {
+      for (const entry of Object.values(savedRef.current)) {
+        if (!entry.browser || abort.signal.aborted) continue;
+        const key = entry.item.key;
+        const recover = async () => {
+          const info = await browserCacheInfo(entry.id);
+          if (abort.signal.aborted || activeSaves.current.has(key) || savedRef.current[key]?.id !== entry.id) return;
+          if (!info) {
+            await deleteBrowserCache(entry.id);
+            forgetSaved(entry);
+          } else if (!entry.path) {
+            completeSaved(entry, info);
+          }
+        };
+        try {
+          if (navigator.locks) await navigator.locks.request("kanah-cache:" + key, { ifAvailable: true },
+            async lock => { if (lock) await recover(); });
+          else if (entry.path) await recover();
+        } catch { /* Keep the index if storage is temporarily unavailable. */ }
+      }
+    }
+    async function setupCache() {
+      const capabilities = await api<{ mediaCache: boolean; browserCache: boolean }>("/api/capabilities",
+        { signal: abort.signal }).catch(() => undefined);
+      if (abort.signal.aborted) return;
+      if (capabilities?.mediaCache) {
+        setCacheMode("server");
+        return reconcile(Object.values(savedRef.current).filter(entry => !entry.browser));
+      }
+      if (capabilities?.browserCache || hasCacheWorker()) {
+        setCacheMode("browser");
+        try {
+          await prepareCacheWorker();
+          if (!abort.signal.aborted) await restoreBrowserCache();
+        } catch (e) {
+          if (!abort.signal.aborted) setMessage(errorText(e, "浏览器无法启用离线缓存。"));
+        }
+      }
+    }
+    function syncTabs(event: StorageEvent) {
+      if (event.key && event.key !== "kanah-web:v1:saved") return;
+      savedRef.current = recoverRecords<SavedMedia>("saved");
+      setSaved(savedRef.current);
+    }
+    window.addEventListener("storage", syncTabs);
+    void setupCache();
+    return () => {
+      window.removeEventListener("storage", syncTabs);
+      clearTimeout(timer);
+      abort.abort();
+    };
   }, []);
 
   function remember(item: MediaItem, position: number, duration: number, finished: boolean) {
@@ -383,7 +440,12 @@ function App() {
       if (!found) throw new Error("西瓜资源站暂时没有可直接播放的资源。");
       setVodState({ busy: "", error: "" });
     } catch (error) {
-      if (!request.signal.aborted) setVodState({ busy: "", error: errorText(error, "西瓜资源站暂不可用。") });
+      if (request.signal.aborted) return;
+      const cached = Object.values(savedRef.current).reverse().find(entry => entry.item.movie && entry.path);
+      if (cached) {
+        setMessage("片库暂时无法连接，已打开缓存。");
+        openStoredFilm(cached.item, false);
+      } else setVodState({ busy: "", error: errorText(error, "影视来源暂不可用。") });
     } finally {
       endVod(request);
     }
@@ -405,7 +467,7 @@ function App() {
       : await trackAssets(track, request.signal);
     if (request.signal.aborted) return;
     const item = trackItem(track, assets);
-    const displayCover = assets.cover ? await playbackPath({ url: assets.cover }, request.signal).catch(() => assets.cover) : "";
+    const displayCover = extras?.browser ? assets.cover : assets.cover ? await playbackPath({ url: assets.cover }, request.signal).catch(() => assets.cover) : "";
     if (request.signal.aborted) return;
     setMusic({
       track, assets, displayCover, queue, item, playable: withSavedPlayback(item, extras),
@@ -450,7 +512,9 @@ function App() {
     if (view === "vod") {
       const entry = Object.values(progressRef.current).filter(entry => entry.item.kind === "vod" && !entry.finished)
         .sort((a, b) => b.updated - a.updated)[0];
-      if (entry) openStoredFilm(entry.item, false);
+      const offline = !navigator.onLine && Object.values(savedRef.current).reverse().find(saved => saved.item.movie && saved.path);
+      if (entry && (!offline || savedRef.current[entry.item.key]?.path)) openStoredFilm(entry.item, false);
+      else if (offline) openStoredFilm(offline.item, false);
       else void loadFilmLanding();
     }
     if (view === "music") {
@@ -464,9 +528,50 @@ function App() {
 
   async function saveCache(item: MediaItem, assets?: TrackAssets) {
     const existing = savedRef.current[item.key];
-    if (existing?.path) { setSettings("cache"); return; }
+    if (existing?.path || activeSaves.current.has(item.key)) { setSettings("cache"); return; }
     const stream = item.streams[0];
-    if (!stream || activeSaves.current.has(item.key)) return;
+    if (!stream) return;
+    if (cacheMode === "browser") {
+      const key = item.key;
+      const download = async () => {
+        if (downloads.current.size >= 2) { setMessage("正在缓存两个项目，请稍后再试。"); return; }
+        if (recoverRecords<SavedMedia>("saved")[key]?.path) { setSettings("cache"); return; }
+        const entry: SavedMedia = {
+          browser: true, id: crypto.randomUUID(), item: durableItem(item),
+          lyric: assets?.lyric, translation: assets?.translation,
+        };
+        const controller = new AbortController();
+        downloads.current.set(key, controller);
+        activeSaves.current.add(key);
+        setPending(new Set(activeSaves.current));
+        setTransfers(value => ({ ...value, [key]: 0 }));
+        try {
+          writeSaved(value => ({ ...value, [key]: entry }));
+          setMessage(hasCacheWorker() ? "正在缓存，请保持页面打开。" : "正在准备离线组件，请保持页面打开。");
+          await prepareCacheWorker();
+          controller.signal.throwIfAborted();
+          const path = await playbackPath(stream, controller.signal);
+          const info = await saveInBrowser(entry.id, path, controller.signal,
+            bytes => setTransfers(value => ({ ...value, [key]: bytes })));
+          completeSaved(entry, info);
+          setMessage("已缓存 " + item.title);
+        } catch (error) {
+          await deleteBrowserCache(entry.id).catch(() => {});
+          try { forgetSaved(entry); } catch { /* Reconciled at next startup. */ }
+          setMessage(controller.signal.aborted ? "已取消缓存。" : errorText(error, "无法保存缓存。"));
+        } finally {
+          downloads.current.delete(key);
+          activeSaves.current.delete(key);
+          setPending(new Set(activeSaves.current));
+          setTransfers(value => { const next = { ...value }; delete next[key]; return next; });
+        }
+      };
+      if (!navigator.locks) return download();
+      return navigator.locks.request("kanah-cache:" + key, { ifAvailable: true }, async lock => {
+        if (lock) await download();
+        else setMessage("另一个页面正在缓存此项目。");
+      });
+    }
     const entry = existing || {
       id: crypto.randomUUID(), item: durableItem(item), lyric: assets?.lyric, translation: assets?.translation,
     };
@@ -476,7 +581,7 @@ function App() {
       writeSaved(value => ({ ...value, [item.key]: entry }));
       const path = await playbackPath(stream);
       const info = await api<CacheInfo>("/api/cache", { data: { id: entry.id, path } });
-      writeSaved(value => ({ ...value, [item.key]: { ...entry, ...info } }));
+      completeSaved(entry, info);
       setMessage("已缓存 " + item.title);
     } catch (error) {
       try {
@@ -484,7 +589,7 @@ function App() {
         if (response.status === 404) forgetSaved(entry);
         if (response.status === 200) {
           const info = await response.json() as CacheInfo;
-          writeSaved(value => ({ ...value, [item.key]: { ...entry, ...info } }));
+          completeSaved(entry, info);
           setMessage("已缓存 " + item.title);
           return;
         }
@@ -497,14 +602,29 @@ function App() {
   }
 
   async function removeCache(entry: SavedMedia) {
-    await api("/api/cache/" + entry.id, { method: "DELETE" });
+    if (entry.browser) {
+      if (!entry.path && navigator.locks) {
+        await navigator.locks.request("kanah-cache:" + entry.item.key, { ifAvailable: true }, async lock => {
+          if (!lock) throw new Error("请先在缓存发起页取消任务。");
+          await deleteBrowserCache(entry.id);
+        });
+      } else await deleteBrowserCache(entry.id);
+    } else await api("/api/cache/" + entry.id, { method: "DELETE" });
     forgetSaved(entry);
-    if (entry.path && film?.playable.streams[0]?.url === entry.path && film.item.streams.length) {
-      setFilm({ ...film, playable: film.item, startAt: resumeAt(film.item.key), autoPlay: false });
+    if (entry.path && film?.playable.streams[0]?.url === entry.path) {
+      if (film.item.streams.length) {
+        setFilm({ ...film, playable: film.item, startAt: resumeAt(film.item.key), autoPlay: false });
+      } else {
+        vodRequest.current?.abort();
+        setFilm(null);
+        opened.current.delete("vod");
+        if (viewRef.current === "vod") void loadFilmLanding();
+      }
     }
     if (entry.path && music?.playable.streams[0]?.url === entry.path && entry.item.track) {
       const track = localTracks(libraryRef.current).find(item => item.id === entry.item.track?.id) || entry.item.track;
-      openMusic(track, [track], false);
+      if (viewRef.current === "music") openMusic(track, [track], false);
+      else { setMusic(null); opened.current.delete("music"); }
     }
     setMessage("已删除 " + entry.item.title + " 的缓存");
   }
@@ -543,6 +663,8 @@ function App() {
   }}>
     {view === "vod" && <TvScene kind="vod" handle={scene} compact={compact}
       onFullscreen={fullscreen} onLines={openLines} onEpisodes={() => setPanel("episodes")}
+      openCache={cacheEnabled ? () => setSettings("cache") : undefined}
+      cachedVideo={film ? saved[film.item.key] : undefined}
       lineName={film?.details.lines[film.line]?.label}
       description={film?.details.description} year={film?.details.year}
       menuOpen={overlay} onMenu={onMenu}
@@ -552,11 +674,13 @@ function App() {
       onRetry={retryMovie.current ?? (() => void loadFilmLanding())} onPosition={film && ((time, duration, end) => remember(film.item, time, duration, end)) || undefined}
       onSelect={pickEpisode}
       onLong={cacheEnabled && film ? index => {
-        if (filmEpisodes[index]) void saveCache(episodeItem(library, film.details, film.sourceId, film.line, index));
+        if (!filmEpisodes[index]) { setSettings("cache"); return; }
+        void saveCache(episodeItem(library, film.details, film.sourceId, film.line, index));
       } : undefined}
       onEnded={film && film.episode + 1 < filmEpisodes.length
         ? () => selectEpisode(film.sourceId, film.details, film.line, film.episode + 1, true) : undefined} />}
     {view === "music" && <TvScene kind="music" handle={scene} compact={compact} menuOpen={overlay} onMenu={onMenu}
+      openCache={cacheEnabled ? () => setSettings("cache") : undefined}
       cache={music ? cacheState(music.item.key) : undefined}
       title={music?.track.title} subtitle={music?.track.artist} cover={music?.displayCover} lyrics={lyrics}
       item={music?.playable} startAt={music ? (music.autoPlay ? music.startAt : resumeAt(music.item.key)) : undefined}
@@ -575,6 +699,8 @@ function App() {
       onMovie={(source, info) => void openMovie(source, info)} onResume={entry => openStoredFilm(entry.item)}
       onTrack={(track, queue) => openMusic(track, queue)} />}
     {settings && <SourceDialog cacheEnabled={cacheEnabled} initialTab={settings} library={library} saved={saved} pending={pending}
+      browserCache={cacheMode === "browser"} transfers={transfers}
+      onCancel={key => downloads.current.get(key)?.abort()}
       onChange={changeLibrary} onRemoveCache={removeCache} onPlayCache={playCache} onClose={() => setSettings(undefined)} />}
     {panel === "episodes" && <Dialog title="选集" onClose={() => setPanel(undefined)}>
       <EpisodeGrid rows={rows} selected={film?.episode ?? 0} onPick={pickEpisode} />

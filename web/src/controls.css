@@ -224,3 +224,12 @@
 .dialog-heading .icon-button { height: 44px; width: 44px; border-radius: 50%; }
 .dialog-heading h2 { font-size: 18px; }
 .tv-options button { padding: 12px 14px; min-height: 50px; overflow-wrap: anywhere; }
+.cache-action { color: #c4e2ff; }
+.media-actions button.cache-action {
+  padding-inline: 12px;
+  color: #cfe7ff;
+  background: #82baff20;
+  border: 1px solid #82baff42;
+  border-radius: 18px;
+  font-weight: 600;
+}
