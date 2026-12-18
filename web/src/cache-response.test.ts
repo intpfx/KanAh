@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readCacheResponse } from "../shared/cache-response";
+import { readCacheResponse, retryAfterMs, retryHeader, withCacheBody } from "../shared/cache-response";
 
 const signal = () => new AbortController().signal;
 const tag = { ETag: '"file-v1"' };
@@ -28,6 +28,52 @@ test("preserves a structured upstream refusal relayed as HTTP 502 without retryi
   expect(result).toBe(response);
   expect(retries).toBe(0);
   expect(await result.json()).toEqual({ error: "provider denied access" });
+});
+
+test("only a marked relay 502 retries, retaining the original error schema", async () => {
+  let requests = 0;
+  const result = await readCacheResponse(async () => ++requests === 1
+    ? Response.json({ error: "temporary" }, { status: 502, headers: { [retryHeader]: "502" } })
+    : new Response("ok"), signal());
+  expect(requests).toBe(2);
+  expect(await result.text()).toBe("ok");
+});
+
+test("honors bounded Retry-After delays for 429 and avoids early retries for long or malformed holds", async () => {
+  expect(retryAfterMs("3")).toBe(3000);
+  expect(retryAfterMs(new Date(Date.now() + 60_000).toUTCString())).toBeGreaterThan(58_000);
+  for (const value of ["11", "invalid", new Date(Date.now() + 60_000).toUTCString()]) {
+    let count = 0;
+    const result = await readCacheResponse(async () => {
+      count++;
+      return new Response(null, { status: 429, headers: { "Retry-After": value } });
+    }, signal());
+    expect(result.status).toBe(429);
+    expect(count).toBe(1);
+  }
+  let requests = 0;
+  const start = performance.now();
+  const result = await readCacheResponse(async () => ++requests === 1
+    ? new Response(null, { status: 429, headers: { "Retry-After": "1" } })
+    : new Response("ready"), signal());
+  expect(performance.now() - start).toBeGreaterThanOrEqual(980);
+  expect(await result.text()).toBe("ready");
+  expect(requests).toBe(2);
+});
+
+test("body monitoring and byte-range assembly preserve the final URL and filtered response type", async () => {
+  const url = "https://cdn.example.test/final/list.m3u8";
+  const source = Object.defineProperties(part("abcd", "0-3/4"), {
+    url: { value: url }, type: { value: "cors" }, redirected: { value: true },
+  });
+  const wrapped = withCacheBody(source, source.body!);
+  const assembled = await readCacheResponse(async () => wrapped, signal());
+  for (const result of [wrapped, assembled]) {
+    expect(result.type).toBe("cors");
+    expect(result.url).toBe(url);
+    expect(result.redirected).toBe(true);
+  }
+  expect(await assembled.text()).toBe("abcd");
 });
 
 test("normalizes a full byte range without requiring validators", async () => {

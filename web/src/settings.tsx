@@ -6,7 +6,7 @@ import {
 } from "./content";
 import { isXiguaSource, type SavedMedia } from "./library";
 import { GlassPane } from "./glass";
-import { describeCacheProgress, sizeLabel, type CacheProgress } from "./cache-progress";
+import { describeCacheProgress, retainedPartsLabel, sizeLabel, type CacheProgress } from "./cache-progress";
 import { Dialog, errorText, Status } from "./ui";
 
 export type SourceTab = "vod" | "music" | "cache";
@@ -16,7 +16,7 @@ const modes = [["api", "MacCMS"], ["tvbox", "TVBox"], ["direct", "视频链接"]
 const literalInput = { autoCapitalize: "none", autoCorrect: "off", spellCheck: false } as const;
 const maxPlaylistBytes = 4 * 1024 * 1024;
 
-export function SourceDialog({ cacheEnabled, browserCache, transfers, cancellable, cacheError, onCancel, initialTab, library, saved, pending, onChange, onRemoveCache, onPlayCache, onClose }: {
+export function SourceDialog({ cacheEnabled, browserCache, transfers, cancellable, cacheError, onCancel, initialTab, library, saved, pending, onChange, onRemoveCache, onRetryCache, onPlayCache, onClose }: {
   cacheError: string;
   cacheEnabled: boolean;
   browserCache: boolean;
@@ -29,6 +29,7 @@ export function SourceDialog({ cacheEnabled, browserCache, transfers, cancellabl
   pending: Set<string>;
   onChange: UpdateLibrary;
   onRemoveCache: (entry: SavedMedia) => Promise<void>;
+  onRetryCache: (entry: SavedMedia) => void;
   onPlayCache: (entry: SavedMedia) => void;
   onClose: () => void;
 }) {
@@ -45,7 +46,8 @@ export function SourceDialog({ cacheEnabled, browserCache, transfers, cancellabl
       {tab === "music" && <MusicSettings tracks={library.tracks} change={onChange} />}
       {tab === "cache" && browserCache && <p className="muted">缓存保存在当前浏览器。下载和投屏期间请保持页面打开，清除站点数据会移除缓存。</p>}
       {tab === "cache" && cacheError && <Status error>{cacheError}</Status>}
-      {tab === "cache" && <CacheSettings transfers={transfers} cancellable={cancellable} cancel={onCancel} entries={Object.values(saved)} pending={pending} remove={onRemoveCache}
+      {tab === "cache" && <CacheSettings transfers={transfers} cancellable={cancellable} cancel={onCancel}
+        entries={Object.values(saved)} pending={pending} remove={onRemoveCache} retry={onRetryCache}
         play={entry => { onClose(); onPlayCache(entry); }} />}
     </div>
   </Dialog>;
@@ -248,26 +250,35 @@ function CacheMeter({ entry, progress }: { entry: SavedMedia; progress?: CachePr
   </div>;
 }
 
-function CacheSettings({ entries, pending, remove, play, transfers, cancellable, cancel }: {
+function CacheSettings({ entries, pending, remove, retry, play, transfers, cancellable, cancel }: {
   transfers: Record<string, CacheProgress>; cancellable: Set<string>; cancel: (key: string) => void;
+  retry: (entry: SavedMedia) => void;
   entries: SavedMedia[]; pending: Set<string>; remove: (entry: SavedMedia) => Promise<void>; play: (entry: SavedMedia) => void;
 }) {
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
   const [deleting, setDeleting] = useState("");
   if (!entries.length) return <div className="empty-block"><Download size={29} /><span>还没有缓存的剧集或歌曲。</span></div>;
-  const saving = (entry: SavedMedia) => !entry.path && pending.has(entry.item.key);
-  const ordered = [...entries.filter(saving), ...entries.filter(entry => !saving(entry))];
+  const ordered = entries.map(entry => {
+    const saving = !entry.path && pending.has(entry.item.key);
+    const failure = !entry.path && !saving ? entry.failure : undefined;
+    const status = entry.path ? sizeLabel(entry.size) : saving || failure ? "" : "等待完成";
+    return {
+      entry, saving, failure, order: saving ? 0 : failure ? 1 : 2,
+      name: [entry.item.title, entry.item.subtitle].filter(Boolean).join(" "),
+      subtitle: [entry.item.subtitle, status].filter(Boolean).join(" · "),
+      failureId: "cache-failure-" + entry.id, retained: retainedPartsLabel(failure?.progress),
+    };
+  }).sort((a, b) => a.order - b.order);
   return <>
     <h3>缓存管理</h3>
     <div className="settings-list">
-      {ordered.map(entry => <div className="settings-row" key={entry.id}>
+      {ordered.map(({ entry, saving, failure, name, subtitle, failureId, retained }) => <div className="settings-row" key={entry.id}>
         {entry.item.kind === "music" ? <Music2 size={19} /> : <Clapperboard size={19} />}
-        <span className="row-text"><strong>{entry.item.title}</strong>
-          <span>{[entry.item.subtitle, entry.path ? sizeLabel(entry.size) : saving(entry) ? "" : "等待完成"].filter(Boolean).join(" · ")}</span></span>
-        {saving(entry) ? <>
+        <span className="row-text"><strong>{entry.item.title}</strong>{subtitle && <span>{subtitle}</span>}</span>
+        {saving ? <>
           {cancellable.has(entry.item.key) && <button type="button" className="quiet-button"
-            aria-label={["取消缓存", entry.item.title, entry.item.subtitle].filter(Boolean).join(" ")}
+            aria-label={"取消缓存 " + name}
             onClick={() => cancel(entry.item.key)}>取消缓存</button>}
           <CacheMeter entry={entry} progress={transfers[entry.item.key]} />
         </> : confirm === entry.id ? <>
@@ -279,9 +290,15 @@ function CacheSettings({ entries, pending, remove, play, transfers, cancellable,
               .finally(() => setDeleting(""));
           }}>删除</button>
         </> : <>
+          {failure && <button type="button" className="button compact cache-retry" aria-label={"重试缓存 " + name}
+            aria-describedby={failureId} onClick={() => { setError(""); retry(entry); }}>重试</button>}
           {entry.path && <button type="button" className="button compact" onClick={() => play(entry)}>播放</button>}
-          {!pending.has(entry.item.key) && <RemoveButton title={entry.item.title} onClick={() => setConfirm(entry.id)} />}
+          {!pending.has(entry.item.key) && <RemoveButton title={name} onClick={() => setConfirm(entry.id)} />}
         </>}
+        {failure && <div className="cache-failure" role="status" id={failureId}>
+          <p><strong>缓存失败</strong> {failure.message}</p>
+          {retained && <p>{retained}</p>}
+        </div>}
       </div>)}
     </div>
     {error && <Status error>{error}</Status>}

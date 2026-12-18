@@ -46,9 +46,10 @@ function CacheCaption({ task, label }: { task?: ReturnType<typeof describeCacheP
 function CacheAction({ cache, cacheProgress, manage, onCache, glass }: CacheActionProps & { glass?: boolean }) {
   if (!onCache) return null;
   const task = !manage && cache === "saving" ? describeCacheProgress(cacheProgress) : undefined;
-  const label = manage ? "缓存管理" : cache === "saved" ? "已缓存" : "缓存";
-  const hint = task && `${task.phase} ${task.metric}，查看缓存管理`;
-  const icon = task ? <LoaderCircle className="spinner" /> : cache === "saved" ? <CheckCheck /> : <Download />;
+  const failed = !manage && cache === "failed";
+  const label = manage ? "缓存管理" : failed ? "缓存失败" : cache === "saved" ? "已缓存" : "缓存";
+  const hint = failed ? "缓存失败，查看原因并重试" : task && `${task.phase} ${task.metric}，查看缓存管理`;
+  const icon = task ? <LoaderCircle className="spinner" /> : failed ? <RotateCw /> : cache === "saved" ? <CheckCheck /> : <Download />;
   const caption = <CacheCaption task={task} label={label} />;
   return glass
     ? <GlassButton className="glass-action cache-action" pull={false} onClick={onCache} aria-label={hint} title={hint}>

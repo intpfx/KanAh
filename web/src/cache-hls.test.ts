@@ -153,3 +153,56 @@ test("direct playlists do not initiate downloads to local or credentialed addres
   }
   expect(requested).toHaveLength(0);
 });
+
+test("resumes only the missing HLS resources across new relay sessions and rejects changed plans", async () => {
+  const { read, write, requested } = fixture({ "a.ts": "body", "b.ts": "second", "c.ts": "third" });
+  const signatures: string[] = [];
+  const counts: number[] = [];
+  async function run(session: string, playlist: string, keep?: string) {
+    requested.length = 0;
+    counts.length = 0;
+    const next = new URL(root.href.replace("this-session", session));
+    await saveHls(next, new Response(playlist), read, write, {
+      async resume(digest, files) {
+        signatures.push(digest);
+        expect(digest).toMatch(/^[0-9a-f]{64}$/);
+        return new Set(digest === keep ? files.slice(0, 1) : []);
+      },
+      onParts(count) { counts.push(count); },
+    });
+  }
+  await run("first", vod("a.ts", "b.ts"));
+  expect(counts).toEqual([0,1,2]);
+  await run("second", vod("a.ts", "b.ts"), signatures[0]);
+  expect(signatures[1]).toBe(signatures[0]);
+  expect(requested).toEqual(["b.ts"]);
+  expect(counts).toEqual([1,2]);
+  for (const changed of [vod("b.ts", "a.ts"), vod("c.ts", "b.ts"), vod("#EXTINF:1,", "a.ts", "b.ts")]) {
+    await run("third", changed, signatures[0]);
+    expect(signatures.at(-1)).not.toBe(signatures[0]);
+    expect(requested.length).toBe(2);
+  }
+});
+
+test("direct resume distinguishes signed URLs, retries transient reads and identifies a refused part", async () => {
+  const { write } = fixture();
+  const url = new URL("https://media.example.test/manifest.m3u8");
+  const hashes: string[] = [];
+  const options = {
+    direct: true,
+    async resume(hash: string) { hashes.push(hash); return new Set<string>(); },
+    retryWrite: (reason: unknown) => reason instanceof TypeError,
+  };
+  let reads = 0;
+  await saveHls(url, new Response(vod("a.ts?sig=one")), async () => {
+    if (++reads === 1) throw new TypeError("connection interrupted");
+    return new Response("first");
+  }, write, options);
+  expect(reads).toBe(2);
+  await expect(saveHls(url, new Response(vod("a.ts?sig=two")), async () => {
+    reads++;
+    throw new Error("HTTP 403");
+  }, write, options)).rejects.toThrow(/第 1 个分片.*403/);
+  expect(reads).toBe(3);
+  expect(hashes[0]).not.toBe(hashes[1]);
+});

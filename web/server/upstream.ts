@@ -15,9 +15,14 @@ const RESTRICTED_HEADERS = new Set([
 ]);
 
 export class SourceError extends Error {
-  constructor(message: string, readonly status = 400) {
+  constructor(message: string, readonly status = 400, readonly upstreamStatus?: number, readonly retryAfter?: string | null) {
     super(message);
   }
+}
+
+export function temporaryNetworkFailure(error: unknown) {
+  const code = (error as NodeJS.ErrnoException)?.code ?? "";
+  return /^(?:EAI_AGAIN|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH)$/.test(code);
 }
 
 export function httpUrl(value: unknown, base?: URL): URL {
@@ -202,7 +207,7 @@ async function openUpstream(
     if (error instanceof SourceError) throw error;
     if (signal.aborted) throw signal.reason;
     if (connect.signal.aborted) throw new SourceError("来源连接超时，请稍后重试", 504);
-    throw new SourceError("无法连接来源，请检查地址和网络", 502);
+    throw new SourceError("无法连接来源，请检查地址和网络", 502, temporaryNetworkFailure(error) ? 502 : undefined);
   } finally {
     clearTimeout(deadline);
   }
@@ -251,7 +256,8 @@ export async function upstreamRequest(url: URL, options: UpstreamOptions): Promi
 export function requireSuccess(result: Upstream): void {
   if (result.status >= 200 && result.status < 300) return;
   void result.body?.cancel().catch(() => {});
-  throw new SourceError(`来源返回 HTTP ${result.status}，请检查来源后重试`, 502);
+  throw new SourceError(`来源返回 HTTP ${result.status}，请检查来源后重试`, 502,
+    result.status, result.headers.get("Retry-After"));
 }
 
 export function decodedBody(payload: Payload, status = 502): ReadableStream<Uint8Array> | null {

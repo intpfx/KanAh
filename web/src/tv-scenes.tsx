@@ -198,7 +198,7 @@ export function TvScene({
   const transport = item && !failure && !isLoading && <Transport play={play} toggle={toggle}
     step={delta => { interact(); player.current?.step(delta); }} />;
   const currentCache = video ? (cachedVideo?.path ? "saved" : rows[selected]?.cache) : cache;
-  const cacheAction = item && onLong ? () => onLong(selected) : openCache;
+  const cacheAction = item && onLong && currentCache !== "failed" ? () => onLong(selected) : openCache;
   const actions = <MediaActions lineName={lineName} onLines={onLines}
     onEpisodes={immersive && rows.length ? onEpisodes : undefined}
     cache={currentCache} cacheProgress={cacheProgress} onCache={cacheAction} manage={!item} />;

@@ -1,4 +1,5 @@
 import { saveHls } from "./cache-hls";
+import { hlsCheckpoint, readCheckpoint, retainedProgress, type Checkpoint } from "./cache-checkpoint";
 import { CacheReadError, finalMediaURL, readCacheMedia, useCacheSource } from "./cache-source";
 import type { CacheProgress } from "./cache-progress";
 import type { Stream } from "./content";
@@ -69,6 +70,11 @@ export async function deleteBrowserCache(id: string) {
   await caches.delete(namespace + id);
 }
 
+export async function browserCacheProgress(id: string) {
+  const marker = await caches.match(basePath(id) + "partial.json", { cacheName: namespace + id });
+  return retainedProgress(await readCheckpoint(marker));
+}
+
 // A native video may request any byte range. Keep direct files in independently readable blocks.
 export async function writeBlocks(response: Response, write: (block: Uint8Array) => Promise<void>,
   signal: AbortSignal, blockSize = chunkSize, onRead?: (size: number) => void) {
@@ -111,7 +117,10 @@ function declared(response: Response) {
 
 function ensureComplete(response: Response, size: number) {
   const expected = declared(response);
-  if (!size || (expected !== undefined && expected !== size)) throw new CacheReadError("文件不完整，请重新缓存。");
+  // CORS may expose the wire size but hide Content-Encoding after decoding.
+  if (!size || (expected !== undefined && (size < expected || (size > expected && response.type !== "cors")))) {
+    throw new CacheReadError("文件不完整，请重新缓存。");
+  }
 }
 
 const extensions: Record<string, string> = {
@@ -123,13 +132,15 @@ const extensions: Record<string, string> = {
 export async function saveInBrowser(id: string, stream: Stream, relayPath: () => Promise<string>,
   signal: AbortSignal, progress: (value: CacheProgress) => void): Promise<CacheInfo> {
   if (!hasCacheWorker()) throw new Error("离线组件未就绪，请刷新后重试。");
+  const marker = await caches.match(basePath(id) + "partial.json", { cacheName: namespace + id });
+  const previous = await readCheckpoint(marker);
   return useCacheSource(stream, relayPath, signal,
-    (url, direct) => download(id, url, direct, !!stream.hls, signal, progress),
-    () => progress({ bytes: 0, phase: "retrying" }));
+    (url, direct) => download(id, url, direct, !!stream.hls, signal, progress, previous),
+    () => progress({ bytes: 0, phase: "retrying" }), previous?.direct === false);
 }
 
 async function download(id: string, url: URL, direct: boolean, isPlaylist: boolean, signal: AbortSignal,
-  progress: (value: CacheProgress) => void): Promise<CacheInfo> {
+  progress: (value: CacheProgress) => void, previous?: Checkpoint): Promise<CacheInfo> {
   const base = basePath(id);
   const storage = await navigator.storage?.estimate?.().catch(() => undefined);
   const available = storage?.quota ? storage.quota - (storage.usage ?? 0) : Infinity;
@@ -137,7 +148,9 @@ async function download(id: string, url: URL, direct: boolean, isPlaylist: boole
   const combined = AbortSignal.any([signal, abort.signal]);
   const read = (target: URL) => readCacheMedia(target, direct, combined, () => report("retrying"));
   const store = await caches.open(namespace + id);
+  const checkpoint = hlsCheckpoint(store, base, direct, previous);
   let size = 0;
+  let reusedBytes = 0;
   let lastUpdate = -Infinity;
   let totalBytes: number | undefined;
   let completedParts: number | undefined;
@@ -151,9 +164,9 @@ async function download(id: string, url: URL, direct: boolean, isPlaylist: boole
   }
   function reserve(bytes: number) {
     combined.throwIfAborted();
-    if (size + bytes > available) throw new Error(quotaMessage);
+    if (size - reusedBytes + bytes > available) throw new Error(quotaMessage);
     size += bytes;
-    report("downloading", false);
+    if (!previous || totalParts !== undefined) report("downloading", false);
   }
   try {
     const first = await read(url);
@@ -173,20 +186,29 @@ async function download(id: string, url: URL, direct: boolean, isPlaylist: boole
         }));
         const mime = response.headers.get("Content-Type") ?? "application/octet-stream";
         const headers = new Headers({ "Content-Type": mime });
-        if (declared(response)) headers.set("Content-Length", String(declared(response)));
+        if (response.type !== "cors" && declared(response)) headers.set("Content-Length", String(declared(response)));
         try {
           await store.put(base + file, new Response(body, { headers }));
           ensureComplete(response, count);
         } catch (error) {
           size -= count;
+          await store.delete(base + file).catch(() => {});
           throw error;
         }
+        if (file.startsWith("part-")) await checkpoint.saved(file, count);
       }, {
         direct,
+        async resume(digest, names) {
+          const retained = await checkpoint.resume(digest, names);
+          reusedBytes = checkpoint.progress?.bytes ?? 0;
+          size += reusedBytes;
+          return retained;
+        },
         onParts(done, total) {
+          const initial = totalParts === undefined;
           completedParts = done;
           totalParts = total;
-          report("downloading", done === 0 || done === total);
+          report("downloading", initial || done === total || done === 1);
         },
         retryWrite(error) {
           if (combined.aborted || !(error instanceof TypeError || error instanceof CacheReadError)) return false;
@@ -195,6 +217,7 @@ async function download(id: string, url: URL, direct: boolean, isPlaylist: boole
         },
       });
     } else {
+      if (previous) throw new Error("此线路的媒体格式已变更，请删除旧任务后重新缓存。");
       const ext = extensions[type] ?? (!type || type === "application/octet-stream" ?
         path.toLowerCase().match(/\.(mp4|webm|m4a|mp3|aac|flac|wav|ogg)$/)?.[1] : undefined);
       if (!ext) throw new CacheReadError("暂不支持缓存此格式。");
@@ -216,12 +239,18 @@ async function download(id: string, url: URL, direct: boolean, isPlaylist: boole
     const verified = await browserCacheInfo(id);
     combined.throwIfAborted();
     if (!verified || verified.size !== size) throw new Error("无法核对缓存，请重试。");
+    await checkpoint.finish().catch(() => {});
     return info;
   } catch (error) {
     abort.abort();
-    await deleteBrowserCache(id);
+    await checkpoint.flush().catch(() => {});
+    const retain = !signal.aborted && (checkpoint.progress?.completedParts ?? 0) > 0;
+    if (!retain) await deleteBrowserCache(id);
+    else await store.delete(base + "complete.json");
     if (signal.aborted) throw new Error("已取消缓存。");
     if (error instanceof Error && error.name === "QuotaExceededError") throw new Error(quotaMessage);
+    // A relay fallback after a mid-download error could discard an entire direct plan.
+    if (retain && error instanceof CacheReadError) throw new Error(error.message);
     throw error;
   }
 }

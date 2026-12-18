@@ -1,6 +1,7 @@
 import { GD_API, GD_RESPONSE_LIMIT, readGdLinuxJson, readGdWebJson, useGdWebView } from "./gd-web";
+import { retryAfterMs, retryHeader, transientStatuses } from "../shared/cache-response";
 import { registerMedia, relayMedia } from "./relay";
-import { boundedText, httpUrl, requireSuccess, SourceError, sourceHeaders, upstreamRequest } from "./upstream";
+import { boundedText, httpUrl, requireSuccess, SourceError, sourceHeaders, temporaryNetworkFailure, upstreamRequest } from "./upstream";
 
 type JsonObject = Record<string, unknown>;
 type ApiInput = { body: JsonObject; signal: AbortSignal };
@@ -369,6 +370,7 @@ function apiResponse(body: unknown, status = 200, allow?: string) {
 export async function handleSourceApi(request: Request): Promise<Response | undefined> {
   const url = new URL(request.url);
   const action = endpoints.get(url.pathname);
+  const repeatable = !action || action === vodCatalog || action === vodDetail;
   try {
     if (!action) return await relayMedia(request, url);
     if (request.method !== "POST") return apiResponse({ error: "此接口仅支持 POST" }, 405, "POST");
@@ -386,10 +388,21 @@ export async function handleSourceApi(request: Request): Promise<Response | unde
     if (!body) throw new SourceError("请求须为 JSON 对象");
     return apiResponse(await action({ body, signal }));
   } catch (error) {
-    if (error instanceof SourceError) return apiResponse({ error: error.message }, error.status, error.status === 405 ? "GET, HEAD" : undefined);
+    if (error instanceof SourceError) {
+      const response = apiResponse({ error: error.message }, error.status, error.status === 405 ? "GET, HEAD" : undefined);
+      if (repeatable && error.upstreamStatus && transientStatuses.has(error.upstreamStatus)) {
+        response.headers.set(retryHeader, String(error.upstreamStatus));
+        if (error.retryAfter && Number.isFinite(retryAfterMs(error.retryAfter))) {
+          response.headers.set("Retry-After", error.retryAfter);
+        }
+      }
+      return response;
+    }
     if (error instanceof DOMException && error.name === "TimeoutError") {
       return apiResponse({ error: "来源请求超时，请稍后重试" }, 504);
     }
-    return apiResponse({ error: "无法读取来源，请检查地址、网络和媒体格式" }, 502);
+    const response = apiResponse({ error: "无法读取来源，请检查地址、网络和媒体格式" }, 502);
+    if (repeatable && temporaryNetworkFailure(error)) response.headers.set(retryHeader, "502");
+    return response;
   }
 }

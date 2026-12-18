@@ -1,6 +1,31 @@
 const incomplete = "来源返回的媒体范围或长度不完整，请重试或切换线路。";
-const transient = new Set([500, 502, 503, 504]);
 const maxRanges = 32_768;
+export const retryHeader = "X-Kanah-Retry-Status";
+export const transientStatuses = new Set([429, 500, 502, 503, 504]);
+
+// The relay retains its public 502 JSON shape for upstream errors. Only an
+// explicit hint from the relay makes such a response eligible for retry.
+export function retryStatus(response: Response) {
+  const json = /^application\/json(?:\s*;|$)/i.test(response.headers.get("Content-Type") ?? "");
+  const status = response.status === 502 && json
+    ? Number(response.headers.get(retryHeader)) : response.status;
+  return transientStatuses.has(status) ? status : undefined;
+}
+
+export function retryAfterMs(value: string) {
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  if (Number.isFinite(date) && new Date(date).toUTCString() === value) return Math.max(0, date - Date.now());
+  return Infinity;
+}
+
+// Fetch metadata drives the manifest base URL and the handling of compressed
+// CORS responses. A new Response with a replacement body otherwise loses it.
+export function withCacheBody(source: Response, body: ReadableStream<Uint8Array>, init: ResponseInit = source) {
+  return Object.defineProperties(new Response(body, init), {
+    url: { value: source.url }, redirected: { value: source.redirected }, type: { value: source.type },
+  });
+}
 
 function pause(ms: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
@@ -48,33 +73,40 @@ function inspect(response: Response, offset: number, previous?: { total: number;
   return { total, end, validator, reader: response.body.getReader() };
 }
 
+// Only use this for repeatable reads, never for creating sessions or mutating data.
+export async function retryRead(request: () => Promise<Response>, active: AbortSignal, onRetry?: () => void) {
+  for (let attempt = 0; ; attempt++) {
+    active.throwIfAborted();
+    let delay = 200 * 2 ** attempt;
+    try {
+      const response = await request();
+      if (active.aborted) void response.body?.cancel().catch(() => {});
+      active.throwIfAborted();
+      const status = retryStatus(response);
+      const after = response.headers.get("Retry-After");
+      if (attempt === 2 || !status || (status === 429 && after === null)) return response;
+      if (after !== null) delay = Math.max(delay, retryAfterMs(after));
+      // Never shorten a server-specified hold or wait indefinitely in a worker.
+      if (delay > 10_000) return response;
+      void response.body?.cancel().catch(() => {});
+    } catch (error) {
+      active.throwIfAborted();
+      if (attempt === 2 || !(error instanceof TypeError ||
+          error instanceof DOMException && ["NetworkError", "TimeoutError"].includes(error.name))) throw error;
+    }
+    onRetry?.();
+    await pause(delay, active);
+  }
+}
+
 // The caller owns the URL policy and passes the same signal to fetch. Retry only
 // before handing bytes to the consumer, so a retry can never duplicate a write.
 export async function readCacheResponse(
-  request: (headers: Headers) => Promise<Response>, signal: AbortSignal, onRetry?: () => void,
+  request: (headers: Headers, active: AbortSignal) => Promise<Response>, signal: AbortSignal, onRetry?: () => void,
 ): Promise<Response> {
   const stop = new AbortController();
   const active = AbortSignal.any([signal, stop.signal]);
-  async function load(headers: Headers) {
-    for (let attempt = 0; ; attempt++) {
-      active.throwIfAborted();
-      try {
-        const response = await request(headers);
-        if (active.aborted) void response.body?.cancel().catch(() => {});
-        active.throwIfAborted();
-        // Our relay also uses 502 for an explicit refusal from an upstream provider.
-        const refusal = response.status === 502 && /^application\/json(?:\s*;|$)/i.test(response.headers.get("Content-Type") ?? "");
-        if (attempt === 2 || refusal || !transient.has(response.status)) return response;
-        void response.body?.cancel().catch(() => {});
-      } catch (error) {
-        active.throwIfAborted();
-        if (attempt === 2 || !(error instanceof TypeError ||
-            error instanceof DOMException && ["NetworkError", "TimeoutError"].includes(error.name))) throw error;
-      }
-      onRetry?.();
-      await pause(200 * 2 ** attempt, active);
-    }
-  }
+  const load = (headers: Headers) => retryRead(() => request(headers, active), active, onRetry);
 
   const first = await load(new Headers());
   if (first.status !== 206 && (first.status !== 200 || !first.headers.has("Content-Range"))) return first;
@@ -120,5 +152,5 @@ export async function readCacheResponse(
     },
     cancel(reason) { stop.abort(reason); },
   }, { highWaterMark: 0 });
-  return new Response(body, { headers });
+  return withCacheBody(first, body, { headers });
 }

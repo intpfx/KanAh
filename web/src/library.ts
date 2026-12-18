@@ -1,4 +1,6 @@
 import { cachePrefix, prepareCacheWorker } from "./browser-cache";
+import type { CacheProgress } from "./cache-progress";
+import { retryRead } from "../shared/cache-response";
 import {
   emptyLibrary, localMovies, xiguaSource,
   type Library, type MovieDetails, type MovieInfo, type MovieSource, type Stream, type Track, type TrackAssets,
@@ -28,6 +30,7 @@ export interface Progress {
 
 export interface SavedMedia {
   browser?: boolean;
+  failure?: { message: string; progress?: CacheProgress };
   id: string;
   item: MediaItem;
   path?: string;
@@ -93,19 +96,25 @@ export async function api<T>(path: string, options: {
   data?: object; method?: "GET" | "POST" | "DELETE"; signal?: AbortSignal;
 } = {}): Promise<T> {
   let response: Response;
+  const readOnly = path === "/api/vod/catalog" || path === "/api/vod/detail";
+  const timeout = readOnly ? AbortSignal.timeout(32_000) : undefined;
+  const signal = timeout && options.signal ? AbortSignal.any([options.signal, timeout]) : timeout ?? options.signal;
+  const payload = options.data ? JSON.stringify(options.data) : undefined;
+  const request = () => fetch(path, {
+    method: options.method ?? (options.data ? "POST" : "GET"),
+    headers: options.data ? { "Content-Type": "application/json" } : undefined,
+    body: payload, signal,
+  });
   try {
-    response = await fetch(path, {
-      method: options.method ?? (options.data ? "POST" : "GET"),
-      headers: options.data ? { "Content-Type": "application/json" } : undefined,
-      body: options.data ? JSON.stringify(options.data) : undefined,
-      signal: options.signal,
-    });
+    response = readOnly ? await retryRead(request, signal!) : await request();
   } catch (error) {
     if (options.signal?.aborted) throw error;
-    throw new Error("无法连接看啊服务，请检查 Bun 是否正在运行。");
+    if (timeout?.aborted) throw new Error("读取影视来源超时，请稍后重试。");
+    throw new Error("无法连接看啊服务，请检查网络后重试。");
   }
-  const json = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(json.error || "请求失败，请稍后重试。");
+  const json = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(json?.error || "看啊服务暂时不可用（HTTP " + response.status + "），请稍后重试。");
+  if (readOnly && !json) throw new Error("未能完整读取影视信息，请重试。");
   return json as T;
 }
 
@@ -187,6 +196,27 @@ export function playbackPath(stream: Stream, signal?: AbortSignal): Promise<stri
 export function durableItem(item: MediaItem): MediaItem {
   const track = item.track && { ...item.track, url: undefined, lyric: undefined };
   return { ...item, streams: [], track };
+}
+
+// Refresh short-lived stream URLs without persisting them in the download list.
+// A reordered or removed episode must never silently select a different video.
+export async function refreshDownload(library: Library, item: MediaItem, signal: AbortSignal) {
+  if (item.movie) {
+    const { sourceId, id, lineId, episodeId } = item.movie;
+    const details = await movieDetails(library, sourceId, id, signal);
+    const line = details.lines.findIndex(value => value.id === lineId);
+    const episode = details.lines[line]?.episodes.findIndex(value => value.id === episodeId) ?? -1;
+    if (episode >= 0) {
+      const refreshed = episodeItem(library, details, sourceId, line, episode);
+      if (refreshed.key === item.key) return { item: refreshed, assets: undefined };
+    }
+  } else if (item.track) {
+    const track = localTracks(library).find(value => value.id === item.track?.id) ?? item.track;
+    const assets = await trackAssets(track, signal);
+    const refreshed = trackItem(track, assets);
+    if (refreshed.key === item.key && assets.url) return { item: refreshed, assets };
+  }
+  throw new Error("原来的线路或内容已失效，请重新选择。");
 }
 
 export function withSavedPlayback(item: MediaItem, saved?: SavedMedia): MediaItem {

@@ -6,6 +6,11 @@ const playlistType = "application/vnd.apple.mpegurl";
 const maxPlaylistBytes = 2 * 1024 ** 2;
 const maxPlaylists = 24;
 const maxAssets = 20_000;
+async function digest(value: string) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 const commonTag = /^#EXT(?:M3U$|-X-(?:VERSION:|INDEPENDENT-SEGMENTS$|START:))/;
 const mediaTag = /^#EXT(?:INF:|-X-(?:TARGETDURATION:|MEDIA-SEQUENCE:|DISCONTINUITY-SEQUENCE:|PLAYLIST-TYPE:|I-FRAMES-ONLY$|ENDLIST$|BYTERANGE:|DISCONTINUITY$|PROGRAM-DATE-TIME:|BITRATE:))/;
 
@@ -80,6 +85,7 @@ export async function saveHls(
   write: (name: string, response: Response) => Promise<void>,
   options: {
     direct?: boolean;
+    resume?: (digest: string, names: readonly string[]) => Promise<Set<string>>;
     onParts?: (completed: number, total: number) => void;
     retryWrite?: (error: unknown) => boolean;
   } = {},
@@ -88,6 +94,7 @@ export async function saveHls(
   const playlists = new Map<string, string>();
   const visiting = new Set<string>();
   const assets = new Map<string, string>();
+  const manifests: string[] = [];
   let playlistCount = 0;
 
   function source(value: string, base: URL) {
@@ -187,33 +194,57 @@ export async function saveHls(
       }
       if (!segments) throw new Error("HLS 清单没有可缓存的分片。");
     }
-    await write(name, new Response(output.join("\n") + "\n", { headers: { "Content-Type": playlistType } }));
+    const contents = output.join("\n") + "\n";
+    if (options.resume) manifests[index] = await digest(contents);
+    await write(name, new Response(contents, { headers: { "Content-Type": playlistType } }));
     visiting.delete(url.href);
     playlists.set(url.href, name);
     return name;
   }
 
   await playlist(source(root.href, root), first);
+  let retained: Set<string> | undefined;
+  if (options.resume) {
+    // Bind relative part numbers to all selected playlists and ordered resource
+    // URLs. Relay filenames already hash the upstream URL across session IDs.
+    const hashes = [...manifests];
+    let batch: string[] = [];
+    for (const href of assets.keys()) {
+      batch.push(options.direct ? href : href.slice(href.lastIndexOf("/") + 1));
+      if (batch.length === 256) {
+        hashes.push(await digest(JSON.stringify(batch)));
+        batch = [];
+      }
+    }
+    if (batch.length) hashes.push(await digest(JSON.stringify(batch)));
+    retained = await options.resume(await digest(JSON.stringify([!!options.direct, manifests.length, hashes])),
+      [...assets.values()]);
+  }
   const pending = assets.entries();
-  let completed = 0;
-  options.onParts?.(0, assets.size);
+  let completed = retained?.size ?? 0;
+  options.onParts?.(completed, assets.size);
   let failure: { cause: unknown } | undefined;
   async function worker() {
     try {
       for (const [href, name] of pending) {
         if (failure) break;
+        if (retained?.has(name)) continue;
         for (let attempt = 0; ; attempt++) {
-          const response = await load(new URL(href));
-          if (failure) {
-            await response.body?.cancel().catch(() => {});
-            return;
-          }
           try {
+            const response = await load(new URL(href));
+            if (failure) {
+              await response.body?.cancel().catch(() => {});
+              return;
+            }
             await write(name, response);
             options.onParts?.(++completed, assets.size);
             break;
           } catch (error) {
-            if (failure || attempt >= 1 || !options.retryWrite?.(error)) throw error;
+            if (failure || attempt >= 1 || !options.retryWrite?.(error)) {
+              if (!(error instanceof Error) || error.name === "QuotaExceededError" || error.name === "AbortError") throw error;
+              const message = "第 " + name.split(/[-.]/)[1] + " 个分片下载失败，" + error.message;
+              throw error instanceof CacheReadError ? new CacheReadError(message) : new Error(message);
+            }
           }
         }
       }

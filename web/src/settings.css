@@ -30,7 +30,17 @@
 .source-dialog .advanced-form summary { cursor: pointer; }
 .source-dialog .source-form,
 .source-dialog .source-form label { grid-template-columns: minmax(0, 1fr); }
-.settings-row:has(.cache-meter) { flex-wrap: wrap; padding: 8px 0 14px; }
+.settings-row:has(.cache-meter, .cache-failure) { flex-wrap: wrap; padding: 8px 0 14px; }
+.source-dialog .cache-retry { color: var(--tv-blue); border-color: #82baff52; }
+.cache-failure {
+  flex: 0 0 100%;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.cache-failure strong { color: #ffb6a7; margin-inline-end: 4px; }
+.cache-failure p + p { color: #c0c7d4; font-size: 13px; font-variant-numeric: tabular-nums; margin-top: 3px; }
 .cache-meter {
   flex: 0 0 100%;
   min-width: 0;

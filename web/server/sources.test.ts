@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { retryHeader, retryStatus } from "../shared/cache-response";
 import { handleSourceApi } from "./sources";
 
 let fixture: ReturnType<typeof Bun.serve>;
@@ -32,6 +33,12 @@ beforeAll(() => {
     async fetch(request) {
       const url = new URL(request.url);
       switch (url.pathname) {
+        case "/overloaded":
+          return new Response(null, { status: 429, headers: { "Retry-After": "3" } });
+        case "/temporary":
+          return new Response(null, { status: 503, headers: { "Retry-After": "not a date" } });
+        case "/refused":
+          return new Response(null, { status: 403, headers: { "Retry-After": "2", [retryHeader]: "502" } });
         case "/region-denied.m3u8":
           return new Response("<h1>403 Forbidden</h1>The region has been denied.", { status: 403 });
         case "/cms/api":
@@ -221,5 +228,41 @@ test("relay identifies an upstream playback region restriction", async () => {
   const registration = await post("/api/media", { url: target("/region-denied.m3u8"), hls: true });
   const response = await call((await registration.json()).path);
   expect(response.status).toBe(502);
+  expect(retryStatus(response)).toBeUndefined();
   expect(await response.json()).toEqual({ error: "视频来源限制了当前服务器所在地区，请切换可用的影视来源。" });
+});
+
+test("relay marks temporary failures without retrying refusals or forwarding uncontrolled headers", async () => {
+  for (const [name, status, after] of [["overloaded", 429, "3"], ["temporary", 503, null],
+    ["refused", 403, null], ["missing", 404, null]] as const) {
+    const registration = await post("/api/media", { url: target("/" + name) });
+    const response = await call((await registration.json()).path);
+    expect(response.status).toBe(502);
+    expect(retryStatus(response)).toBe(status === 403 || status === 404 ? undefined : status);
+    expect(response.headers.get("Retry-After")).toBe(after);
+    expect((await response.json()).error).toContain("HTTP " + status);
+  }
+});
+
+test("a reset before the relay receives headers is marked as a transient 502", async () => {
+  const reset = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(_request, server) { void server.stop(true); return new Response(); },
+  });
+  try {
+    const registration = await post("/api/media", { url: reset.url.href });
+    const response = await call((await registration.json()).path);
+    expect(response.status).toBe(502);
+    expect(retryStatus(response)).toBe(502);
+  } finally { await reset.stop(true); }
+});
+
+test("catalog and retry-time detail distinguish temporary upstream failures from refusals", async () => {
+  for (const endpoint of ["/api/vod/catalog", "/api/vod/detail"]) {
+    for (const [path, status] of [["temporary", 503], ["refused", undefined]] as const) {
+      const response = await post(endpoint, { source: { url: target("/" + path) }, id: "test", landing: true });
+      expect(response.status).toBe(502);
+      expect(retryStatus(response)).toBe(status);
+    }
+  }
 });

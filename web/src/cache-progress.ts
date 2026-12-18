@@ -21,6 +21,15 @@ export function sizeLabel(bytes: number | undefined) {
   return (size / 1024 ** 3).toFixed(2) + " GB";
 }
 
+// Bytes received before an error are not necessarily reusable. Show only retained parts.
+export function retainedPartsLabel(progress?: CacheProgress) {
+  if (progress?.completedParts === undefined) return "";
+  const completed = count(progress.completedParts);
+  const total = count(progress.totalParts);
+  const parts = total ? Math.min(completed, total) + " / " + total : completed;
+  return "已保留 " + parts + " 个分片 · " + sizeLabel(progress.bytes);
+}
+
 // Completion is signalled by the committed cache entry, not the last network chunk.
 export function describeCacheProgress(progress: CacheProgress = { bytes: 0, phase: "preparing" }) {
   const phase = phases[progress.phase ?? "downloading"];

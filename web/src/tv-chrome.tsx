@@ -11,7 +11,7 @@ export interface ChromeRow {
   title: string;
   subtitle?: string;
   progress?: number;
-  cache?: "saving" | "saved";
+  cache?: "saving" | "saved" | "failed";
 }
 
 export function ChromeRows({ rows, focus, selected, theme, blocked, onFocus, onSelect, onLong }: {
